@@ -1,0 +1,12 @@
+name: probe
+on:
+  push:
+    branches: [arena/1fbd8f06-mobile-gta-clone]
+    paths: [.github/workflows/probe.yml]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::notice title=sdk::ANDROID_HOME=$ANDROID_HOME NDK=$(ls $ANDROID_HOME/ndk | tr '\n' ' ') BT=$(ls $ANDROID_HOME/build-tools | tail -4 | tr '\n' ' ') PLATFORMS=$(ls $ANDROID_HOME/platforms | tail -5 | tr '\n' ' ') CMAKE=$(ls $ANDROID_HOME/cmake | tr '\n' ' ')"
+          echo "::notice title=java::$(java -version 2>&1 | head -1) | $(clang --version | head -1) | cores $(nproc)"
