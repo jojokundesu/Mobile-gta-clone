@@ -1,0 +1,86 @@
+# Temporary: builds Mesa's Adreno shader compiler (freedreno, run without a GPU through its drm-shim) so that shaders can be measured for an Adreno 610,
+# and hands the files over as git blobs.
+name: Shader tools
+
+on:
+  push:
+    paths: [".github/workflows/shader-tools.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  mesa:
+    runs-on: ubuntu-latest
+    container: debian:12
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl xz-utils build-essential pkg-config bison flex python3-mako python3-yaml python3-pip python3-ply libdrm-dev libexpat1-dev zlib1g-dev libzstd-dev libelf-dev
+          pip install --break-system-packages meson ninja
+
+      - name: Mesa
+        run: |
+          ver=$(curl -sfL https://archive.mesa3d.org/ | grep -o 'mesa-2[0-9]\.[0-9]*\.[0-9]*\.tar\.xz' | sort -uV | tail -n 1)
+          echo "::notice::$ver"
+          curl -sfLO "https://archive.mesa3d.org/$ver"
+          tar xf "$ver"
+          cd mesa-*/
+          grep -n 'getenv\|FD_GPU_ID' src/freedreno/drm-shim/freedreno_noop.c | head -20
+          meson setup build --prefix=/opt/mesa --libdir=lib -Dbuildtype=release -Dgallium-drivers=freedreno -Dvulkan-drivers= -Dplatforms= -Degl=enabled \
+            -Dgbm=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dllvm=disabled -Dtools=drm-shim > setup.log 2>&1 || { tail -40 setup.log; exit 1; }
+          ninja -C build > build.log 2>&1 || { grep -B5 -A20 'error' build.log | head -80; exit 1; }
+          ninja -C build install > /dev/null
+          find build -name '*drm_shim*.so' -exec cp {} /opt/mesa/lib/ \;
+          ls -la /opt/mesa/lib /opt/mesa/lib/dri 2>/dev/null
+
+      - name: Try it
+        run: |
+          mkdir -p /tmp/t && cd /tmp/t
+          printf '#version 310 es\nlayout(location=0) in vec4 p;\nout highp vec2 u;\nvoid main(){ u=p.zw; gl_Position=vec4(p.xy,0.,1.); }\n' > 0.vert
+          printf '#version 310 es\nprecision highp float;\nin vec2 u;\nuniform sampler2D s;\nlayout(location=0) out vec4 c;\nvoid main(){ vec4 a=texture(s,u); c=a*a+sin(u.x); }\n' > 0.frag
+          cat > s.cpp <<'EOF'
+          #include <EGL/egl.h>
+          #include <EGL/eglext.h>
+          #include <GLES3/gl31.h>
+          #include <GLES2/gl2ext.h>
+          #include <cstdio>
+          int main() {
+            auto platform = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+            EGLDisplay d = platform(0x31DD, EGL_DEFAULT_DISPLAY, nullptr);
+            if (!eglInitialize(d, nullptr, nullptr)) return puts("no EGL"), 1;
+            eglBindAPI(EGL_OPENGL_ES_API);
+            const EGLint a[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE, EGL_NONE};
+            EGLContext c = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a);
+            if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) return puts("no context"), 1;
+            printf("%s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+          }
+          EOF
+          g++ -I/opt/mesa/include s.cpp -L/opt/mesa/lib -lEGL -lGLESv2 -o s
+          LD_LIBRARY_PATH=/opt/mesa/lib LD_PRELOAD=$(ls /opt/mesa/lib/libfreedreno_noop_drm_shim.so) FD_GPU_ID=610 EGL_LOG_LEVEL=debug ./s 2>&1 | tail -30
+
+      - name: Hand over
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/out/lib && cp -a /opt/mesa/lib/*.so* /tmp/out/lib/
+          for d in dri gbm; do [ -d /opt/mesa/lib/$d ] && cp -a /opt/mesa/lib/$d /tmp/out/lib/; done
+          for f in $(find /tmp/out -name '*.so*' -type f); do
+            LD_LIBRARY_PATH=/opt/mesa/lib ldd "$f" | awk '/=> \//{print $3}' | grep -v -E '/opt/mesa|libc\.so|libm\.so|libpthread|libdl\.so|librt\.so' | while read -r dep; do cp -L -n "$dep" /tmp/out/lib/ || true; done
+          done
+          strip --strip-unneeded $(find /tmp/out -name '*.so*' -type f) || true
+          cp -a /opt/mesa/include /tmp/out/include
+          cd /tmp/out && tar cJf /tmp/mesa.tar.xz .
+          ls -la /tmp/mesa.tar.xz
+          cd /tmp && split -b 30M mesa.tar.xz part.
+          for p in part.*; do
+            python3 -c 'import base64,json,sys; json.dump({"encoding":"base64","content":base64.b64encode(open(sys.argv[1],"rb").read()).decode()}, open("req.json","w"))' "$p"
+            sha=$(curl -sf -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" --data-binary @req.json \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/git/blobs" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+            echo "::notice::blob $p $sha"
+          done
