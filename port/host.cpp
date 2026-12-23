@@ -3,7 +3,7 @@
 //   g++ -std=c++17 -O1 -I. port/host.cpp -lEGL -lGLESv2 -lpthread -o gridlock-host
 //   ./gridlock-host SAVE_DIR WIDTH HEIGHT < script
 // Script, one command a line (positions in pixels): frames N | sim N (the same without drawing) | shot FILE.ppm | down ID X Y | move ID X Y
-// | up ID | tap X Y | back | log | at X Y Z (put the player there, on foot: world metres) | seat N (into the nearest car 0, motorbike 1, bicycle 2) | arm (every weapon)
+// | up ID | tap X Y | back | log | at X Y Z (put the player there, on foot: world metres) | seat N (into the nearest car 0, motorbike 1, bicycle 2) | arm (every weapon) | talk (start a conversation)
 #define GAME_PORT 1
 #include "../gridlock.cpp"
 #include "app.h"
@@ -193,6 +193,8 @@ int main(int argc, char **argv) {
       picture();
     } else if (c == "back")
       touch.tap(pad::ESC);
+    else if (c == "talk")
+      missions.talk(0, {{C_MINA, "A first thing to say, with a button to go on."}, {C_MINA, "And a second one."}});
     else if (c == "arm")
       for (int k = 0; k < WP_N; k++) hero.has[k] = true, hero.ammo[k] = 50;
     else if (float z = 0; c == "at" && sscanf(line, "%*s %f %f %f", &x, &y, &z) == 3)
@@ -208,6 +210,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "mode %d page %d hero mode %d pos %.1f %.1f %.1f veh %d  buttons:", (int)game.mode, (int)front.page, hero.mode, hero.p.x, hero.p.y, hero.p.z, hero.veh);
       for (const auto &b : touch.buttons)
         fprintf(stderr, " %s%s@%.0f,%.0f", b.flags & Touch::HIDDEN ? "~" : "", b.label ? b.label : "*", b.x / k, b.y / k);
+      if (missions.talking()) fprintf(stderr, "  talking: beat %d of %d, %.2f of %.2f s", (int)missions.beat, (int)missions.scene.size(), missions.beatT, missions.beatD);
       fprintf(stderr, "  scale %.2f lite %d half %d\n", R.scale, (int)R.lite, (int)app.half);
       if (FILE *f = fopen("/proc/self/status", "r")) {  // how much memory, at most and now
         for (char l[128]; fgets(l, sizeof l, f);)

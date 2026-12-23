@@ -390,7 +390,7 @@ struct Touch {
         ink.box(b.x + 3, b.y - 11, 6, 22, 2, ink_);
       }
     }
-    if (where == MAP || where == TAPE || hero.dead || hero.busted) return;
+    if (where == MAP || where == TAPE || hero.dead || hero.busted || missions.talking()) return;
     const Finger *stick = nullptr;
     for (const auto &f : fingers)
       if (f.role == Finger::STICK && !f.up) stick = &f;

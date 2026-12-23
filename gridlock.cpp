@@ -71292,11 +71292,13 @@ struct Hud {
       ink.box(0, H - b, ink.W, b, 0, C(0));
       if (missions.talking()) {
         talk(H - b - 10, dt);
+#ifndef GAME_PORT  // there is a NEXT button to tap
         const char *m = "Next";
         float x = ink.W - 40 - ink.width(FN_BODY, 17, m);
         Ink::Dim d(ink, sat(sceneA * 2 - 1));
         ink.text(FN_BODY, 17, x, H - b * .5f, C(Ink::PAPER), m);
         ink.key(x - 7 - ink.keyW("SPACE", 13), H - b * .5f, "SPACE", 13);
+#endif
         return;
       }
     }
