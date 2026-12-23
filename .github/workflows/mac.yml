@@ -1,0 +1,24 @@
+# The Android port must not break the game it was made from: the Mac build, with the command from the top of gridlock.cpp.
+name: Mac
+
+on:
+  push:
+    paths: [gridlock.cpp, .github/workflows/mac.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          if ! clang++ -std=c++17 -O2 gridlock.cpp -o gridlock -framework Cocoa -framework OpenGL -framework CoreText -framework CoreGraphics -framework AudioToolbox 2> log.txt; then
+            grep -E "error:" log.txt | head -n 30 | sed 's/^/::error::/'
+            exit 1
+          fi
+          echo "::notice::built $(ls -l gridlock | awk '{print $5}') bytes with $(clang++ --version | head -n 1), $(grep -c 'warning:' log.txt) warnings"
