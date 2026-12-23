@@ -7,6 +7,7 @@
 
 #include <aaudio/AAudio.h>
 #include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
@@ -22,7 +23,7 @@
 namespace host {
 
 struct Msg {
-  enum Kind { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, TOUCH_CANCEL, BACK, WINDOW, NO_WINDOW, RESIZED, RESUME, PAUSE, BLUR, QUIT } kind;
+  enum Kind { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP, TOUCH_CANCEL, BACK, WINDOW, NO_WINDOW, RESIZED, RESUME, PAUSE, BLUR, ATTACH, QUIT } kind;
   int id;
   float x, y;  // pixels of the window
   ANativeWindow *window;
@@ -53,11 +54,21 @@ static void postAndWait(Msg::Kind kind, int ms) {
   dealt.wait_for(g, std::chrono::milliseconds(ms), [n] { return done >= n; });
 }
 
+// ---- the activity --------------------------------------------------------------
+// The system may do away with it and make a new one while the program stays (after a change of the phone's theme, say). The game, which is built
+// once a process, goes on and takes up the new one.
+static ANativeActivity *activity;  // the present one, or none; this and the next are guarded by lock
+static jobject instance;           // a global reference to its Java object
+
+// ---- what stays -----------------------------------------------------------------
+static JavaVM *vm;
+static AAssetManager *assets;  // the application's, not one activity's
+static std::string dir;
+
 // ---- the game thread's own ----------------------------------------------------
-static ANativeActivity *activity;
 static JNIEnv *env;
 static pthread_t gameThread;
-static std::string dir;
+static std::string failure;  // why the game cannot go on, once it cannot
 
 static EGLDisplay display = EGL_NO_DISPLAY;
 static EGLConfig config;
@@ -153,8 +164,30 @@ static void closeAudio() {
 }
 
 static void finish() {
-  if (!finishing) ANativeActivity_finish(activity);
-  finishing = true;
+  std::lock_guard<std::mutex> g(lock);
+  if (!finishing && activity) ANativeActivity_finish(activity), finishing = true;
+}
+
+// Calls a method of the activity's Java object, if there is one at the moment.
+template <class F>
+static void onActivity(const char *name, const char *signature, F call) {
+  jobject self = nullptr;
+  {
+    std::lock_guard<std::mutex> g(lock);
+    if (instance) self = env->NewLocalRef(instance);
+  }
+  if (!self) return;
+  jclass c = env->GetObjectClass(self);
+  call(self, env->GetMethodID(c, name, signature));
+  env->DeleteLocalRef(c);
+  env->DeleteLocalRef(self);
+}
+static void showFailure() {
+  onActivity("fail", "(Ljava/lang/String;)V", [](jobject self, jmethodID m) {
+    jstring s = env->NewStringUTF(failure.c_str());
+    env->CallVoidMethod(self, m, s);
+    env->DeleteLocalRef(s);
+  });
 }
 
 static void handle(const Msg &m) {
@@ -208,6 +241,10 @@ static void handle(const Msg &m) {
     case Msg::BLUR:
       if (play) app.away();
       break;
+    case Msg::ATTACH:  // a new activity
+      finishing = false;
+      if (!failure.empty()) showFailure();
+      break;
     case Msg::QUIT:
       if (play) app.away();
       break;
@@ -230,9 +267,8 @@ static void pump(bool wait) {
 
 // ---- starting up ----------------------------------------------------------------
 static float refreshRate() {
-  jclass c = env->GetObjectClass(activity->clazz);
-  const float hz = env->CallFloatMethod(activity->clazz, env->GetMethodID(c, "refreshRate", "()F"));
-  env->DeleteLocalRef(c);
+  static float hz = 60;  // as it was last, while there is no activity to ask
+  onActivity("refreshRate", "()F", [](jobject self, jmethodID m) { hz = env->CallFloatMethod(self, m); });
   return hz;
 }
 
@@ -265,9 +301,8 @@ static void eglStart() {
 
 static void *run(void *) {
   JavaVMAttachArgs args{JNI_VERSION_1_6, "game", nullptr};
-  activity->vm->AttachCurrentThread(&env, &args);
+  vm->AttachCurrentThread(&env, &args);
   pthread_setname_np(pthread_self(), "game");
-  dir = activity->internalDataPath;
   mkdir(dir.c_str(), 0700);
   while (!(window && resumed)) pump(true);
   eglStart();
@@ -394,10 +429,20 @@ static void onNoWindow(ANativeActivity *, ANativeWindow *) {
 static void onResized(ANativeActivity *, ANativeWindow *) { post(Msg::RESIZED); }
 static void onInput(ANativeActivity *, AInputQueue *q) { AInputQueue_attachLooper(q, ALooper_forThread(), 1, input, q); }
 static void onNoInput(ANativeActivity *, AInputQueue *q) { AInputQueue_detachLooper(q); }
-static void onDestroy(ANativeActivity *) {
-  LOG("destroy");
-  postAndWait(Msg::QUIT, 3000);
-  _exit(0);  // the game's state is made to be built once a process; the next start gets a new one
+static void onDestroy(ANativeActivity *a) {
+  JNIEnv *e = a->env;
+  jclass c = e->GetObjectClass(a->clazz);
+  const bool closing = e->CallBooleanMethod(a->clazz, e->GetMethodID(c, "isFinishing", "()Z"));
+  e->DeleteLocalRef(c);
+  LOG(closing ? "destroy" : "destroy; another will be made");
+  if (closing) {
+    postAndWait(Msg::QUIT, 3000);
+    _exit(0);  // the game's state is made to be built once a process; the next start gets a new one
+  }
+  std::lock_guard<std::mutex> g(lock);
+  activity = nullptr;
+  e->DeleteGlobalRef(instance);
+  instance = nullptr;
 }
 
 }  // namespace host
@@ -422,7 +467,7 @@ static void portPump() {  // between the stages of loading
   if (host::window && host::surface == EGL_NO_SURFACE) host::surfaceUp();
 }
 bool portFile(const char *name, std::vector<uint8_t> &out) {
-  AAsset *a = AAssetManager_open(host::activity->assetManager, name, AASSET_MODE_BUFFER);
+  AAsset *a = AAssetManager_open(host::assets, name, AASSET_MODE_BUFFER);
   if (!a) return false;
   out.resize((size_t)AAsset_getLength(a));
   const bool ok = AAsset_read(a, out.data(), out.size()) == (int)out.size();
@@ -438,10 +483,8 @@ void portAudioStop() { host::closeAudio(); }
 [[noreturn]] void portFail(const std::string &why) {
   __android_log_print(ANDROID_LOG_ERROR, "gridlock", "%s", why.c_str());
   if (host::env && pthread_equal(pthread_self(), host::gameThread)) {
-    JNIEnv *env = host::env;
-    const jobject self = host::activity->clazz;
-    jstring s = env->NewStringUTF(why.c_str());
-    env->CallVoidMethod(self, env->GetMethodID(env->GetObjectClass(self), "fail", "(Ljava/lang/String;)V"), s);
+    host::failure = why;
+    host::showFailure();
     host::loading = host::started = false;  // nothing more is played; the dialog's button ends the program
     for (;;) host::pump(true);
   }
@@ -450,7 +493,11 @@ void portAudioStop() { host::closeAudio(); }
 
 extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *, size_t) {
   LOG("create");
-  host::activity = a;
+  {
+    std::lock_guard<std::mutex> g(host::lock);
+    host::activity = a;
+    host::instance = a->env->NewGlobalRef(a->clazz);
+  }
   ANativeActivityCallbacks *c = a->callbacks;
   c->onResume = host::onResume;
   c->onPause = host::onPause;
@@ -462,6 +509,18 @@ extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *, s
   c->onInputQueueCreated = host::onInput;
   c->onInputQueueDestroyed = host::onNoInput;
   c->onDestroy = host::onDestroy;
+  static bool running = false;  // the game thread, from the first activity on
+  if (running) {
+    host::post(host::Msg::ATTACH);
+    return;
+  }
+  running = true;
+  host::vm = a->vm;
+  host::dir = a->internalDataPath;
+  JNIEnv *e = a->env;
+  const jobject application = e->CallObjectMethod(a->clazz, e->GetMethodID(e->GetObjectClass(a->clazz), "getApplication", "()Landroid/app/Application;"));
+  const jobject manager = e->CallObjectMethod(application, e->GetMethodID(e->GetObjectClass(application), "getAssets", "()Landroid/content/res/AssetManager;"));
+  host::assets = AAssetManager_fromJava(e, e->NewGlobalRef(manager));
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setstacksize(&attr, 8u << 20);  // as on the Mac, whose main thread this code was written for

@@ -30,9 +30,9 @@ declare -A TRIPLE=([arm64-v8a]=aarch64-linux-android [armeabi-v7a]=armv7a-linux-
 pids=()
 for abi in $ABIS; do
   mkdir -p build/obj/$abi build/apk/lib/$abi
-  # char is signed where the game was written; 16 KB pages for the newest phones
+  # char is signed where the game was written; 16 KB pages for the newest phones; nodelete, as the game thread outlives activities
   "$TC/${TRIPLE[$abi]}$MIN_SDK-clang++" -std=c++17 -O2 -fsigned-char -fPIC -shared -fvisibility=hidden -ffunction-sections -fdata-sections \
-    -static-libstdc++ -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--build-id \
+    -static-libstdc++ -Wl,-z,nodelete -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--build-id \
     -o build/obj/$abi/libgridlock.so android/main.cpp -laaudio -landroid -llog -lEGL -lGLESv3 > build/obj/$abi/log 2>&1 &
   pids+=($!)
 done

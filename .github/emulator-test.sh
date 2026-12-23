@@ -14,17 +14,18 @@ yes | sdkmanager --licenses > /dev/null 2>&1 || true  # "yes" ends with a broken
 sdkmanager --install platform-tools emulator "$IMG" > /tmp/sdk.txt 2>&1 || { tail -n 40 /tmp/sdk.txt; exit 1; }
 echo no | avdmanager create avd --force -n test -k "$IMG" > /dev/null || exit 1
 cfg=$ANDROID_AVD_HOME/test.avd/config.ini
+# small, and on the lightest setting below: a software graphics chip needs seconds for a picture, and after four Android gives a program up
 sed -i '/^hw\.lcd\.\|^skin\.\|^hw\.ramSize\|^hw\.cpu\.ncore\|^hw\.keyboard\|^hw\.gpu/d' "$cfg"
 cat >> "$cfg" <<'EOF'
-hw.lcd.width=960
-hw.lcd.height=540
-hw.lcd.density=200
+hw.lcd.width=640
+hw.lcd.height=360
+hw.lcd.density=160
 hw.ramSize=4096
 hw.cpu.ncore=4
 hw.gpu.enabled=yes
 hw.keyboard=yes
-skin.name=960x540
-skin.path=960x540
+skin.name=640x360
+skin.path=640x360
 EOF
 alive() { adb shell pidof $PKG > /dev/null; }
 log() { adb logcat -d -s gridlock; }
@@ -91,14 +92,19 @@ sleep 30  # let the system settle
 adb logcat -G 16M
 adb logcat -c
 adb install -r "$APK" || fail "the APK does not install"
+# Battery saver with the rate shown, put where the game keeps its settings
+files=/data/data/$PKG/files
+owner=$(adb shell stat -c %u /data/data/$PKG | tr -d '\r')
+label=$(adb shell ls -Zd /data/data/$PKG | awk '{print $1}')
+adb shell "mkdir -p $files && echo 'quality 1 rate 1' > $files/port.txt && chown -R $owner:$owner $files && chcon -R $label $files && ls -lZ $files"
 adb shell am start -W -n $PKG/.MainActivity
 await 'ready in' 900
-sleep 30
+sleep 90  # the title fades in by the game's clock, which a slow picture holds back
 shot 1-title
 
 # positions as on the game's canvas, 720 high
 H=$(log | grep -oE "window [0-9]+ x [0-9]+" | head -n 1 | awk '{print $4}')
-px() { echo $(($1 * ${H:-540} / 720)); }
+px() { echo $(($1 * ${H:-360} / 720)); }
 adb shell input tap $(px 110) $(px 356)  # PLAY
 await 'mode 1 ' 300
 sleep 60
