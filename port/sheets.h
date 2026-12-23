@@ -2,9 +2,8 @@
 // The names in the first column are the ones on the buttons.
 static const KeySheet &keySheet(int g) {
   static const KeyGroup GAME = {"GAME",
-                                {{"MAP", "City map"},
-                                 {"?", "This list"},
-                                 {"II", "Pause, options"},
+                                {{"TAP", "The round map: city map"},
+                                 {"II", "Pause: map, options"},
                                  {"REPLAY", "Watch it again"},
                                  {"CAM", "Camera"}}};
   static const KeySheet S[GU_N] = {
@@ -98,6 +97,6 @@ static const KeySheet &keySheet(int g) {
       {"REPLAY",
        IC_TAPE,
        {{"ANGLE", "New angles"}, {"BACK", "Back"}},
-       {{"TAPE", {{"ANGLE", "New camera angles"}, {"BACK", "Back to the game"}, {"?", "This list"}}}}}};
+       {{"TAPE", {{"ANGLE", "New camera angles"}, {"BACK", "Back to the game"}}}}}};
   return S[g];
 }
