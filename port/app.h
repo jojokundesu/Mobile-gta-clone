@@ -133,7 +133,7 @@ struct App {
     const double t0 = portNow();
     const float dt = pace.step(t0);
     const bool idle = game.mode == Game::PAUSE && t0 - touched > 15;  // a menu nobody touches needs no sixty pictures a second
-    R.dozing = idle || quality != 0;
+    R.dozing = idle || quality == 3;  // only SHARP keeps its resolution whatever the frame rate
     ears.away = false;
     const bool probe = rate && !idle && game.mode == Game::PLAY && --probeIn <= 0;
     if (probe) R.dozing = true;  // nor should this one's time change what the game draws

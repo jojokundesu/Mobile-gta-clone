@@ -65,21 +65,22 @@ static inline void portDrawBuffer(GLenum b) { glDrawBuffers(1, &b); }  // only e
 // ES wants the client format and type to match the internal format, also when no data is given.
 static inline void portTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum fmt, GLenum type,
                                   const void *px) {
-  static std::vector<float> wide;
+  static std::vector<uint32_t> packed;
   switch (ifmt) {
     case GL_R32F: fmt = GL_RED, type = GL_FLOAT; break;
     case GL_RG16F: fmt = GL_RG, type = GL_FLOAT; break;
     case GL_RG8: fmt = GL_RG, type = GL_UNSIGNED_BYTE; break;
     case GL_R11F_G11F_B10F: fmt = GL_RGB, type = GL_FLOAT; break;
     case GL_DEPTH_COMPONENT24: type = GL_UNSIGNED_INT; break;
-    case GL_RGBA16:  // 16 bit integers in [0, 1] are not there; half floats carry the same picture
-      if (px) {
+    case GL_RGBA16:  // 16 bit integers in [0, 1] are not there. Only the noise is stored so: ten bits carry it in half the bytes of half
+      if (px) {      // floats, and its fourth channel, left with two bits, is never read
         const uint16_t *s = (const uint16_t *)px;
-        wide.resize((size_t)w * h * 4);
-        for (size_t i = 0; i < wide.size(); i++) wide[i] = s[i] / 65535.f;
-        px = wide.data();
+        packed.resize((size_t)w * h);
+        auto ten = [](uint16_t v) { return (uint32_t)((v * 1023u + 32767u) / 65535u); };
+        for (size_t i = 0; i < packed.size(); i++, s += 4) packed[i] = ten(s[0]) | ten(s[1]) << 10 | ten(s[2]) << 20 | (uint32_t)(s[3] >> 14) << 30;
+        px = packed.data();
       }
-      ifmt = GL_RGBA16F, fmt = GL_RGBA, type = GL_FLOAT;
+      ifmt = GL_RGB10_A2, fmt = GL_RGBA, type = GL_UNSIGNED_INT_2_10_10_10_REV;
       break;
   }
   glTexImage2D(target, level, ifmt, w, h, border, fmt, type, px);

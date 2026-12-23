@@ -90,7 +90,7 @@ static void mark(bool on) {
 }
 
 // ---- the picture --------------------------------------------------------------
-static int lines() { return app.quality == 1 ? 720 : 1080; }  // more is wasted on the display on top, and costs on every pixel
+static int lines() { return app.quality == 3 ? 1080 : 720; }  // more is wasted on the display on top, and costs on every pixel of the grade and the HUD
 static void surfaceDown() {
   if (surface == EGL_NO_SURFACE) return;
   eglMakeCurrent(display, spare, spare, context);

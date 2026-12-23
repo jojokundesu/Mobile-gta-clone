@@ -713,6 +713,7 @@ float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return f
 vec2 h22(vec2 p){vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));q+=dot(q,q.yzx+33.33);return fract((q.xx+q.yz)*q.zy);}
 float nsl(vec2 p,float l){return textureLod(uNoise,p,l).r;}
 float lum(vec3 c){return dot(c,vec3(.25,.66,.09));}
+float fifth(float x){ float x2=x*x; return x2*x2*x; }
 float toSun(vec3 d){ return dot(normalize(d.xz+1e-5),normalize(uSky.xz+1e-5))*.5+.5; }      // 1 towards the sun's side of the horizon, 0 away from it
 vec3 hazeCol(vec3 d){ float az=toSun(d); return mix(uPal[7].rgb,uPal[6].rgb,az*az*az); }
 vec3 skyCol(vec3 d){
@@ -733,6 +734,13 @@ vec3 envAt(vec3 d,float rough,float y){
   if(d.y<0.) c=mix(c,uPal[16].rgb,smoothstep(0.,-.12-rough*.3,d.y));
   return c;
 }
+#ifdef GL_ES
+// envAt, baked into two cubes, as seen from street level and from high up, whenever the sky changes. Rough surfaces look into the smaller copies.
+uniform highp samplerCube uEnvLo,uEnvHi;
+vec3 envMap(vec3 d,float rough,float y){
+  float l=min(rough*7.,5.); mediump vec3 c=textureLod(uEnvLo,d,l).rgb; mediump float k=clamp((y-8.)/32.,0.,1.); if(k>0.) c=mix(c,textureLod(uEnvHi,d,l).rgb,k); return c;
+}
+#endif
 // Aerial perspective: a light, height-dependent haze. A kilometre of street stays readable; rain and fog thicken it.
 float hazeAmt(vec3 p){ vec3 v=p-uCam; float d=length(v),k=v.y/uFog.y,h=exp(-max(uCam.y,0.)/uFog.y)*(abs(k)>.001?(1.-exp(-k))/k:1.); return 1.-exp(-d*uFog.x*h-uFog.z*(1.-exp(-d/170.))*min(h,1.)); }
 vec3 fogged(vec3 c,vec3 p){ return mix(c,hazeCol(p-uCam),min(hazeAmt(p),.97)); }
@@ -752,6 +760,12 @@ vec3 pools(vec2 p){ if(uWet<.01) return vec3(0.); float n=nsl(p*.021,1.)*.55+nsl
 vec2 dropRings(vec2 p,float cell,float rate){      // slope of small rings from scattered falling drops
   vec2 g=vec2(0.); for(int k=0;k<3;k++){ vec2 q=p/cell+float(k)*7.31; vec2 gi=floor(q); float s=h21(gi+float(k)*13.),t0=uTime*rate+s*7.,t=fract(t0); vec2 dv=(fract(q)-.5-(h22(gi+floor(t0)*3.7)-.5)*.5)*cell; float r=length(dv),x=(r-t*cell*.46)/(cell*.075);
     g+=dv/(r+1e-3)*cos(x*2.4)*exp(-x*x*.55)*(1.-t)*(1.-t)*smoothstep(.02,.22,t); } return g;
+}
+vec3 puddle(vec2 p){                               // the skate block's own puddles. x: damp ground, y: water cover, z: depth
+  if(max(abs(p.x)-92.,abs(p.y-20.)-62.)>0.) return vec3(0.); float L=-9.; for(int i=0;i<uNPud;i++){ vec4 q=uPud[i]; if(q.z>.1) L=max(L,1.-length((p-q.xy)/vec2(1.,q.w))/q.z); }
+  if(L<-.7) return vec3(0.);
+  L+=(nsl(p*.13,3.)-.5)*.75+(nsl(p*.43+.3,2.)-.5)*.34-.08;
+  return vec3(smoothstep(-.42,.02,L)*(.75+.5*nsl(p*.9,2.)),smoothstep(.0,.11,L),clamp(L*2.2,0.,1.));
 }
 // River surface: wind waves from three layers of a slope map. xy: mean slope over the pixel, z: how much the slopes inside it vary, w: height
 uniform sampler2D uWave;
@@ -786,6 +800,9 @@ void bend(inout vec3 p,inout vec3 n,out vec3 sq,out float amt){ int r=int(aDef+.
 #if defined(P_BASE)&&defined(COLOUR)
 out vec3 vB; out vec3 vK;
 #endif
+#ifdef PHONE
+out mediump vec4 vFog; out vec3 vS0; out vec3 vS1; out vec3 vS2;      // what the phone's pixels take from the corners: haze colour and shadow map positions
+#endif
 void main(){ vec3 p=aP,n=aN.xyz,sq=vec3(0.); float amt=0.; int m=int(aM.x*255.+.5); if(aDef>.5){ bend(p,n,sq,amt); if(m==19||m==6) p+=normalize(n)*min(.16*(sq.x+sq.y+sq.z)+.02*amt,.035); } vec4 q=vec4(p,1.),w=vec4(dot(aI0,q),dot(aI1,q),dot(aI2,q),1.); if(m==12){ float g=uGust,a=.035+.03*sin(g*.43+w.x*.031+w.z*.023); w.x+=a*sin(g*1.9+w.x*.55+w.z*.37+w.y*.6)+.012*sin(g*6.3+dot(w.xyz,vec3(2.1,3.3,1.7))); w.z+=a*cos(g*1.6+w.x*.41-w.z*.52+w.y*.5); w.y+=.5*a*sin(g*2.7+w.x*.9+w.z*.7); }      // foliage stirs in the wind
   gl_Position=uVP*w;
 #ifdef COLOUR
@@ -797,6 +814,10 @@ void main(){ vec3 p=aP,n=aN.xyz,sq=vec3(0.); float amt=0.; int m=int(aM.x*255.+.
 #endif
 #if defined(COLOUR)||defined(CUTDEPTH)
   vP=w.xyz; vUV=aUV; vId=m|int(aM.w*255.+.5)<<8|int(aM.z*255.+.5)<<16; if(m==17&&aTint.w>0.&&fract(sin(dot(floor(aTint.rgb*63.),vec3(1.,7.,31.)))*43.7)>.42) vId|=1<<24; if(aDef>.5) vId|=1<<25;      // bit 24: this colour of car paint carries flakes; 25: the body is bent
+#endif
+#ifdef PHONE
+  { vec3 sn_=normalize(vN.xyz+vec3(0.,1e-4,0.)); vS0=(uSh[0]*vec4(w.xyz+sn_*.025,1.)).xyz*.5+.5; vS1=(uSh[1]*vec4(w.xyz+sn_*.06,1.)).xyz*.5+.5; vS2=(uSh[2]*vec4(w.xyz+sn_*.20,1.)).xyz*.5+.5;
+    vFog=vec4(hazeCol(w.xyz-uCam),0.); }
 #endif
 #if defined(MIRROR)&&!defined(GL_ES)
   gl_ClipDistance[0]=w.y-uPlane-.012;
@@ -833,10 +854,28 @@ const bool hi=false;
 #else
 const bool hi=true;
 #endif
+#ifdef GL_ES
+#define ENV(d,r) envMap(d,r,vP.y)
+#else
 #define ENV(d,r) envAt(d,r,vP.y)
+#endif
 vec4 out_(vec3 c,float a){ c=min(c,vec3(48.)); return vec4(fogged(c.r+c.g+c.b<150.?c:vec3(0.),vP),a); }      // what leaves the shader: neither a glint near infinity nor a sliver of a triangle with no direction may get into the smaller copies of the picture
 float ns(vec2 p){return texture(uNoise,p).r;}
 
+#ifdef GL_ES
+// The first cascade that holds the point, four taps of the chip's own 2 x 2 comparison placed on a turned square, no noise; the outer tenth fades into the
+// next cascade with one tap of it.
+float shadowAt(vec3 p,vec3 n){
+  int c=0; vec3 t=(uSh[0]*vec4(p+n*.025,1.)).xyz*.5+.5; float m=max(abs(t.x-.5),abs(t.y-.5));
+  if(m>.49||t.z>=1.){ c=1; t=(uSh[1]*vec4(p+n*.06,1.)).xyz*.5+.5; m=max(abs(t.x-.5),abs(t.y-.5));
+    if(m>.49||t.z>=1.){ c=2; t=(uSh[2]*vec4(p+n*.20,1.)).xyz*.5+.5; m=max(abs(t.x-.5),abs(t.y-.5));
+      if(m>.49||t.z>=1.){ c=3; t=(uSh[3]*vec4(p+n*.80,1.)).xyz*.5+.5; m=max(abs(t.x-.5),abs(t.y-.5)); if(m>.49||t.z>=1.) return 1.; } } }
+  float fc=float(c),z=t.z-(c<3?.0005:.0002); vec2 o=vec2(.92,.38)*((c==0?1.35:c==1?1.:.85)/SHADOW_SIZE),q=vec2(-o.y,o.x);
+  mediump float s=.25*(texture(uShadow,vec4(t.xy+o,fc,z))+texture(uShadow,vec4(t.xy-o,fc,z))+texture(uShadow,vec4(t.xy+q,fc,z))+texture(uShadow,vec4(t.xy-q,fc,z)));
+  if(m>.44&&c<3){ vec3 u=(uSh[c+1]*vec4(p+n*(c==0?.06:c==1?.20:.80),1.)).xyz*.5+.5; if(max(abs(u.x-.5),abs(u.y-.5))<.49&&u.z<1.) s=mix(s,texture(uShadow,vec4(u.xy,fc+1.,u.z-(c<2?.0005:.0002))),smoothstep(.44,.49,m)); }
+  return s;
+}
+#else
 float shadowTap(vec3 t,float c,mat2 R){
   const vec2 K[8]=vec2[8](vec2(-.32,-.94),vec2(.52,-.68),vec2(.96,-.1),vec2(.46,.52),vec2(-.15,.95),vec2(-.72,.45),vec2(-.85,-.32),vec2(.08,-.12));
   float r=0.; const float px=1./SHADOW_SIZE; for(int i=0;i<8;i++) r+=texture(uShadow,vec4(t.xy+R*K[i]*px,c,t.z)); return r/8.;
@@ -849,6 +888,7 @@ float shadowAt(vec3 p,vec3 n){                     // four cascades, each fading
   }
   return r;
 }
+#endif
 vec3 bump(vec3 n,float h,float k){                 // perturb a normal from a scalar height, using screen derivatives
   vec3 dx=dFdx(vP),dy=dFdy(vP); vec3 r1=cross(dy,n),r2=cross(n,dx); float det=dot(dx,r1);
   vec3 g=sign(det)*(dFdx(h)*r1+dFdy(h)*r2); return normalize(abs(det)*n-g*k);
@@ -859,7 +899,7 @@ float above(float e,float x,float f){ return clamp((x-e)/max(f,1e-4)+.5,0.,1.); 
 float inside(vec2 q,vec2 lo,vec2 hi,vec2 f){ vec2 k=clamp((min(q+f*.5,hi)-max(q-f*.5,lo))/f,0.,1.); return k.x*k.y; }      // share of the pixel that a rectangle covers
 float bar(float x,float c,float w,float f){ return clamp((min(x+f*.5,c+w)-max(x-f*.5,c-w))/f,0.,1.); }
 vec3 desat(vec3 c,float s){ return mix(vec3(lum(c)),c,s); }
-vec3 ambient(vec3 n,float y){                      // sky above, glow from the sun side, light bounced off sunny walls. Down in a street less sky shows, and more of what arrives has been thrown from wall to wall, which makes it warmer
+mediump vec3 ambient(mediump vec3 n,float y){                      // sky above, glow from the sun side, light bounced off sunny walls. Down in a street less sky shows, and more of what arrives has been thrown from wall to wall, which makes it warmer
   vec3 sf=normalize(vec3(uSky.x,0.,uSky.z)+1e-5); vec3 a=mix(uPal[9].rgb,uPal[8].rgb,n.y*.5+.5)+uPal[10].rgb*max(dot(n,sf),0.)+uPal[11].rgb*max(-dot(n,sf),0.); float open_=smoothstep(-.5,24.,y+n.y*4.);
   return a*mix(vec3(1.),vec3(1.42,1.33,1.20),uPal[16].w)*mix(mix(vec3(.80),vec3(1.08,.96,.82),uPal[16].w),vec3(1.),open_); }
 
@@ -867,12 +907,6 @@ vec3 ambient(vec3 n,float y){                      // sky above, glow from the s
 #if defined(P_GROUND)||defined(P_RICH)
 vec3 mirror(vec2 g){                               // half-resolution mirror image, four taps to smooth its edges
   vec2 u=gl_FragCoord.xy/uRes+g,e=1./vec2(textureSize(uRefl,0)); return .25*(texture(uRefl,u+e*vec2(.75,.3)).rgb+texture(uRefl,u+e*vec2(-.3,.75)).rgb+texture(uRefl,u-e*vec2(.75,.3)).rgb+texture(uRefl,u-e*vec2(-.3,.75)).rgb);
-}
-vec3 puddle(vec2 p){                               // the skate block's own puddles. x: damp ground, y: water cover, z: depth
-  if(max(abs(p.x)-92.,abs(p.y-20.)-62.)>0.) return vec3(0.); float L=-9.; for(int i=0;i<uNPud;i++){ vec4 q=uPud[i]; if(q.z>.1) L=max(L,1.-length((p-q.xy)/vec2(1.,q.w))/q.z); }
-  if(L<-.7) return vec3(0.);
-  L+=(nsl(p*.13,3.)-.5)*.75+(nsl(p*.43+.3,2.)-.5)*.34-.08;
-  return vec3(smoothstep(-.42,.02,L)*(.75+.5*nsl(p*.9,2.)),smoothstep(.0,.11,L),clamp(L*2.2,0.,1.));
 }
 vec2 waves(vec2 p,float k0){                       // slope of a few crossing wavelets
   vec2 g=vec2(0.); float ph=nsl(p*.21,3.)*9.; for(int i=0;i<5;i++){ float f=float(i),a=f*2.4+.7,k=k0*(1.+f*.62); vec2 d=vec2(cos(a),sin(a)); g+=d*cos(dot(p,d)*k+uTime*sqrt(9.8*k)*.55+ph)/(1.+f*.35); } return g;
@@ -1004,13 +1038,14 @@ vec3 screenCol(int ch,vec2 u,float a,float seed){
 }
 #endif
 
+#ifndef PHONE
 void main(){
 #if defined(MIRROR)&&defined(GL_ES)
   if(vP.y<uPlane+.012) discard;                     // ES has no user clip planes
 #endif
-  vec3 Ng=normalize(cross(dFdx(vP),dFdy(vP))); vec3 V=uCam-vP; float dist=length(V); V/=dist; if(dot(Ng,V)<0.) Ng=-Ng;
-  vec3 N=normalize(vN.xyz); if(dot(N,Ng)<0.) N=-N;
-  int id=vId&255; float par=float((vId>>8)&255)/255.; vec3 alb=vC.rgb; float rough=vC.a, metal=0., em=float((vId>>16)&255)/255.*8.*uGain, alpha=1., spec=.04, clear=0., wrap=0.; vec3 emi=alb*em; vec2 uv=vUV; vec3 wet=vec3(0.),film=vec3(0.);
+  mediump vec3 Ng=normalize(cross(dFdx(vP),dFdy(vP))); vec3 toCam=uCam-vP; float dist=length(toCam); mediump vec3 V=toCam/dist; if(dot(Ng,V)<0.) Ng=-Ng;
+  mediump vec3 N=normalize(vN.xyz); if(dot(N,Ng)<0.) N=-N;
+  int id=vId&255; float par=float((vId>>8)&255)/255.; mediump vec3 alb=vC.rgb; mediump float rough=vC.a, metal=0., em=float((vId>>16)&255)/255.*8.*uGain, alpha=1., spec=.04, clear=0., wrap=0.; mediump vec3 emi=alb*em; vec2 uv=vUV; mediump vec3 wet=vec3(0.),film=vec3(0.);
   vec2 f2=max(abs(dFdx(uv)),abs(dFdy(uv)))+1e-6, fp=max(abs(dFdx(vP.xz)),abs(dFdy(vP.xz))); float fw=max(f2.x,f2.y), fg=max(fp.x,fp.y);     // pixel footprint in uv and on the ground
   float close=1.-smoothstep(.008,.05,fw);
 
@@ -1191,23 +1226,25 @@ void main(){
 #endif
 
   // ---- lighting
-  float damp=max(min(wet.x,1.),film.x), mw=0.;
+  mediump float damp=max(min(wet.x,1.),film.x), mw=0.;
   if(damp>0.){ alb*=mix(1.,.46,damp); alb=desat(alb,1.+.25*damp); rough=mix(rough,mix(.38,.27,film.x),damp*.85); spec=mix(spec,.05,damp); N=normalize(mix(N,vec3(0.,1.,0.),damp*.6+.35*film.y)); }
 #if defined(P_BASE)||defined(P_WALL)
   if(uWet>0.){ float k=uWet*smoothstep(.1,.7,Ng.y+.12); alb*=1.-.35*k; rough=mix(rough,min(rough,.42),k); }
 #endif
-  float ndl=dot(N,uSun),sn=ndl>-wrap&&uSunCol.g>.002?shadowAt(vP,Ng):0.,dif=max((ndl+wrap)/(1.+wrap),0.)*sn; vec3 ld=uPal[17].rgb*(lampGlow(vP)*(.6+.4*N.y)),ls=vec3(0.); lamps(vP,N,V,rough,wrap,ld,ls); vec3 amb=ambient(N,vP.y);
-  vec3 F0=mix(vec3(spec),alb,metal); vec3 dcol=alb*(1.-metal);
-  vec3 H=normalize(V+uSun); float a=max(rough*rough,.012),nh=max(dot(N,H),0.),vh=clamp(dot(V,H),0.,1.),nv=clamp(dot(N,V),.03,1.); float dd=nh*nh*(a*a-1.)+1.; float D=a*a/(PI*dd*dd); float k=(rough+1.)*(rough+1.)/8.; float nl=max(ndl,0.); float G=1./((nv*(1.-k)+k)*(nl*(1.-k)+k)); vec3 F=F0+(1.-F0)*pow(1.-vh,5.);
-  vec3 c=dcol*(uSunCol*dif+amb+ld)+uSunCol*F*min(D*G*.25,16.)*nl*sn+ls*mix(vec3(1.),alb*14.,metal);
-  vec3 R=reflect(-V,N); vec3 Fe=F0+(max(vec3(1.-rough),F0)-F0)*pow(1.-nv,5.);
+  mediump float ndl=dot(N,uSun),sn=ndl>-wrap&&uSunCol.g>.002?shadowAt(vP,Ng):0.,dif=max((ndl+wrap)/(1.+wrap),0.)*sn; mediump vec3 ld=uPal[17].rgb*(lampGlow(vP)*(.6+.4*N.y)),ls=vec3(0.); lamps(vP,N,V,rough,wrap,ld,ls); mediump vec3 amb=ambient(N,vP.y);
+  mediump vec3 F0=mix(vec3(spec),alb,metal); mediump vec3 dcol=alb*(1.-metal);
+  mediump vec3 H=normalize(V+uSun); mediump float nv=clamp(dot(N,V),.03,1.),nl=max(ndl,0.),vh=clamp(dot(V,H),0.,1.),k=(rough+1.)*(rough+1.)/8.;
+  float a=max(rough*rough,.012),nh=max(dot(N,H),0.),dd=nh*nh*(a*a-1.)+1.;      // the highlight's peak needs all the precision there is
+  mediump float D=a*a/(PI*dd*dd),G=1./((nv*(1.-k)+k)*(nl*(1.-k)+k)); mediump vec3 F=F0+(1.-F0)*fifth(1.-vh);
+  mediump vec3 c=dcol*(uSunCol*dif+amb+ld)+uSunCol*F*min(D*G*.25,16.)*nl*sn+ls*mix(vec3(1.),alb*14.,metal);
+  mediump vec3 R=reflect(-V,N); mediump vec3 Fe=F0+(max(vec3(1.-rough),F0)-F0)*fifth(1.-nv);
 #ifdef P_GROUND
   if(film.x>0.&&Ng.y>.6){ mw=(.04+.96*pow(1.-clamp(dot(normalize(mix(N,vec3(0,1,0),film.y)),V),0.,1.),mix(3.6,5.,film.y)))*mix(film.x*.95,1.,film.y)*(1.-wet.y); c*=1.-.35*film.y*film.z; } else if(hi&&uNight>.01&&Ng.y>.6) mw=uNight*(id==2||id==19?.62:.20)*pow(1.-max(V.y,0.),3.)*(1.-wet.y)*(.55+.9*ns(vP.xz*.05));      // the reflection itself is added by the screen-space pass
   if(!hi||mw==0.||film.x<=0.)
 #endif
   if(rough<.86||metal>.3) c+=ENV(R,rough)*Fe*mix(.55,1.,metal)*(1.-rough*.55);
 #ifdef P_BASE
-  if(clear>0.){ float Fc=.04+.96*pow(1.-nv,5.); vec3 dl=vec3(0.),sl=dl; if(uGridP.w>.5) lamps(vP,N,V,.12,0.,dl,sl); c=mix(c,ENV(R,id==17?.21:mix(.05,.20,uNight)),Fc*clear); c+=(uSunCol*pow(max(dot(R,uSun),0.),420.)*5.*sn+sl)*clear; }
+  if(clear>0.){ mediump float Fc=.04+.96*fifth(1.-nv); mediump vec3 dl=vec3(0.),sl=dl; if(uGridP.w>.5) lamps(vP,N,V,.12,0.,dl,sl); c=mix(c,ENV(R,id==17?.21:mix(.05,.20,uNight)),Fc*clear); c+=(uSunCol*pow(max(dot(R,uSun),0.),420.)*5.*sn+sl)*clear; }
   if(id==18) c+=vec3(.5,.13,.06)*dcol*uSunCol*smoothstep(-.35,.15,ndl)*smoothstep(.45,.05,ndl)*sn*.5;
   if((id==18||id==11)&&uNight>.01) c+=dcol*vec3(.70,.82,1.)*uNight*(.055+.24*pow(1.-nv,2.5)*max(.35+N.y,0.))*smoothstep(16.,6.,distance(vP,uCam));      // people close by never sink into the dark altogether
 #endif
@@ -1230,7 +1267,11 @@ void main(){
   oC=out_(c,mw*(1.-hazeAmt(vP)));
 #endif
 }
+#endif
 )GLSL";
+#ifdef GAME_PORT
+#include "port/phone_glsl.h"  // a second, far cheaper main() for FS_SCENE
+#endif
 // ---- helper, particle and post shaders ----
 
 static const char *FS_DEPTH = R"GLSL(
@@ -1244,6 +1285,22 @@ void main(){ int id=vId&255; if(id==13){ vec2 g=vec2(vUV.x+vUV.y,vUV.x-vUV.y)/.0
 static const char *VS_FULL = R"GLSL(
 out vec2 q; void main(){ q=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(q*2.-1.,.99999,1.); }
 )GLSL";
+
+#ifdef GAME_PORT
+// The block's puddles never change, so phones make this picture of them once and look it up (port/phone_glsl.h).
+static const char *FS_PUDDLES = R"GLSL(
+in vec2 q; out vec4 o; void main(){ o=vec4(puddle(mix(vec2(-92.,-42.),vec2(92.,82.),q)),1.); }
+)GLSL";
+// One face of the cubes that shiny surfaces look into on phones: envAt as seen from height uY.
+static const char *FS_ENV = R"GLSL(
+out vec4 o; uniform int uFace; uniform float uY;
+void main(){
+  vec2 st=gl_FragCoord.xy/uRes*2.-1.; float s=st.x,t=st.y;
+  vec3 d=uFace==0?vec3(1.,-t,-s):uFace==1?vec3(-1.,-t,s):uFace==2?vec3(s,1.,t):uFace==3?vec3(s,-1.,-t):uFace==4?vec3(s,-t,1.):vec3(-s,-t,-1.);
+  o=vec4(envAt(normalize(d),0.,uY),1.);
+}
+)GLSL";
+#endif
 
 static const char *FS_SKY = R"GLSL(
 in vec2 q; out vec4 o; uniform mat4 uIVP;
@@ -1309,7 +1366,13 @@ void main(){ float m=textureLod(uTex,q,0.).a; if(m<.004){ o=vec4(0.); return; } 
   if(p.y<-1.2){ vec4 w=river(p.xz,.55+.25*uRain); n=normalize(vec3(-w.x,1.,-w.y)); rg=sqrt(w.z)*.8; }      // open water
   else { vec3 k=pools(p.xz); float g=nsl(p.xz*1.7,0.); vec2 b=(vec2(texture(uNoise,p.xz*2.3).b,texture(uNoise,p.zx*2.3+.4).b)-.5)*.16*(1.-k.y)/(1.+d*.05); if(uRain>.02) b+=dropRings(p.xz,.42,1.7)*.07*uRain*k.y/(1.+d*.12); n=normalize(vec3(b.x,1.,b.y)); rg=mix(mix(.20,.10+.05*g,min(k.x*1.6,1.)),.006,k.y); }
   vec3 f=normalize(vec3(-V.x,0.,-V.z)+1e-5); n=normalize(n+f*(r.x-.5)*rg*1.2+cross(f,vec3(0,1,0))*(r.y-.5)*rg*.22);                   // roughness smears along the line of sight, which is what draws lamps out into long streaks
-  vec3 R=reflect(-V,n); if(R.y<.01) R=normalize(vec3(R.x,.01,R.z)); vec3 c=envAt(R,.12,p.y+1.); float t=.12+z*.012,s0=0.,L=0.; bool hit=false,hid=false; float grow=1.24+.06*r.x;
+  vec3 R=reflect(-V,n); if(R.y<.01) R=normalize(vec3(R.x,.01,R.z)); 
+#ifdef GL_ES
+  vec3 c=envMap(R,.12,p.y+1.);
+#else
+  vec3 c=envAt(R,.12,p.y+1.);
+#endif
+  float t=.12+z*.012,s0=0.,L=0.; bool hit=false,hid=false; float grow=1.24+.06*r.x;
   for(int i=0;i<26;i++){ vec3 w=p+R*t; vec4 h=uVP*vec4(w,1.); if(h.w<.1) break; vec2 u=h.xy/h.w*.5+.5; if(min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float zz=textureLod(uZ,u,0.).r,dz=h.w-zz; if(dz>0.&&dz<.6+(t-s0)*1.5){ hit=true; L=t; break; } hid=hid||dz>0.; s0=t; t=t*grow+.10; if(t>900.) break; }
   if(hit){ float a=s0,b=L; for(int i=0;i<5;i++){ float mt=(a+b)*.5; vec4 h=uVP*vec4(p+R*mt,1.); vec2 u=h.xy/h.w*.5+.5; if(h.w>textureLod(uZ,u,0.).r) b=mt; else a=mt; } vec4 h=uVP*vec4(p+R*b,1.); vec2 u=h.xy/h.w*.5+.5; vec2 e=smoothstep(vec2(0.),vec2(.06,.10),min(u,1.-u)); float sp=rg*b/(z+b*.6)*uRes.y*1.5; float ml=clamp(log2(max(sp,1.)),0.,5.); vec3 k=textureLod(uTex,u+(r.yx-.5)*exp2(ml)*.6/uRes,ml).rgb; float l=lum(k)*uExp; k*=min(1.+uNight*4.5*smoothstep(.06,.5,l),mix(6.,1.5,smoothstep(.01,.10,rg))/max(l,1e-3)); c=mix(c,k,e.x*e.y); }        // signs are far brighter than a picture can show: their reflections say so
   else if(hid) c*=mix(.85,.40,uNight);           // lost behind something close: most likely a dark wall, not open sky
@@ -1399,7 +1462,7 @@ struct Prog {
   void m(const char *n, const mat4 &a) { glUniformMatrix4fv(u(n), 1, GL_FALSE, a.m); }
 };
 // Every sampler keeps one texture unit for good, so a pass only binds what changes.
-enum Unit { TU_NOISE, TU_ATLAS, TU_REFL, TU_SHADOW, TU_WEAR, TU_LDAT, TU_LIDX, TU_WAVE, TU_WORDS, TU_DEF, TU_A, TU_B, TU_C, TU_D, TU_E, TU_LEAF, TU_METER };
+enum Unit { TU_NOISE, TU_ATLAS, TU_REFL, TU_SHADOW, TU_WEAR, TU_LDAT, TU_LIDX, TU_WAVE, TU_WORDS, TU_DEF, TU_A, TU_B, TU_C, TU_D, TU_E, TU_LEAF, TU_METER, TU_ENV_LO, TU_ENV_HI, TU_PUDDLES, TU_LAMP_D, TU_LAMP_S };
 static GLuint compileStage(GLenum t, const char *name, const char *src, bool common, const std::string &defs) {
   GLuint s = glCreateShader(t);
 #ifdef GAME_PORT
@@ -1448,7 +1511,9 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
   static const std::pair<const char *, int> un[] = {{"uNoise", TU_NOISE}, {"uAtlas", TU_ATLAS}, {"uRefl", TU_REFL}, {"uShadow", TU_SHADOW}, {"uWear", TU_WEAR},
                                                     {"uLDat", TU_LDAT},   {"uLIdx", TU_LIDX},   {"uWave", TU_WAVE}, {"uWords", TU_WORDS},   {"uDef", TU_DEF},
                                                     {"uLeaf", TU_LEAF},   {"uMeter", TU_METER}, {"uTex", TU_A},     {"uZ", TU_B},           {"uDepth", TU_C},
-                                                    {"uBloom", TU_D},     {"uSsr", TU_D},       {"uAO", TU_E},      {"uRoof", TU_E},        {"uFont", TU_A}};
+                                                    {"uBloom", TU_D},     {"uSsr", TU_D},       {"uAO", TU_E},      {"uRoof", TU_E},        {"uFont", TU_A},
+                                                    {"uEnvLo", TU_ENV_LO}, {"uEnvHi", TU_ENV_HI},
+                                                    {"uPuddles", TU_PUDDLES}, {"uLampD", TU_LAMP_D}, {"uLampS", TU_LAMP_S}};
   for (auto &q : un) {
     GLint l = glGetUniformLocation(p.id, q.first);
     if (l >= 0) glUniform1i(l, q.second);
@@ -1577,10 +1642,13 @@ struct Veil {
   }
   bool hides(vec3 c, vec3 h) const {
     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, zn = 0;
+    const float *m = M.m;
+    const vec4 o = clip(c);  // the corners are the middle plus or minus the three half edges
+    const vec3 ex{m[0] * h.x, m[1] * h.x, m[3] * h.x}, ey{m[4] * h.y, m[5] * h.y, m[7] * h.y}, ez{m[8] * h.z, m[9] * h.z, m[11] * h.z};
+    if (o.w - fabsf(ex.z) - fabsf(ey.z) - fabsf(ez.z) < .3f) return false;
     for (int i = 0; i < 8; i++) {
-      vec4 q = clip({c.x + (i & 1 ? h.x : -h.x), c.y + (i & 2 ? h.y : -h.y), c.z + (i & 4 ? h.z : -h.z)});
-      if (q.w < .3f) return false;
-      vec3 s = pixel(q);
+      const vec3 d = (i & 1 ? ex : -ex) + (i & 2 ? ey : -ey) + (i & 4 ? ez : -ez);
+      vec3 s = pixel({o.x + d.x, o.y + d.y, 0, o.w + d.z});
       x0 = std::min(x0, s.x);
       x1 = std::max(x1, s.x);
       y0 = std::min(y0, s.y);
@@ -1944,6 +2012,12 @@ struct GpuMesh {
   std::vector<Chunk> ch;
   std::vector<vec3> wall;
   vec3 c, h;  // vaoI: the same buffers with per-instance attributes; wall: big walls, three corners each; c, h: bounds
+  struct Occluder {  // of one wall triangle: normal (twice the area long), middle, and what hang() would otherwise work out anew for every picture
+    vec3 n, mid;
+    float d, area, half, near2;  // near2: squared distance beyond which it is too small to matter
+  };
+  std::vector<Occluder> occ;
+  float occReach = 0;  // the largest distance at which any of them matters
   void layout(GLuint &a) const {
     glGenVertexArrays(1, &a);
     glBindVertexArray(a);
@@ -1969,6 +2043,15 @@ struct GpuMesh {
     wall = m.wall;
     c = (m.lo + m.hi) * .5f;
     h = (m.hi - m.lo) * .5f;
+    occ.clear();
+    occReach = 0;
+    for (size_t i = 0; i + 2 < wall.size(); i += 3) {
+      const vec3 *p = &wall[i], normal = cross(p[1] - p[0], p[2] - p[0]);
+      const float area = len(normal), half = .5f * sqrtf(area), from = sqrtf(area / .003f);  // hang(): area / max(4, distance - half)^2 > .003
+      const float reach = from > 4 ? from + half : 0;
+      occ.push_back({normal, (p[0] + p[1] + p[2]) / 3, dot(normal, p[0]), area, half, reach * reach});
+      occReach = std::max(occReach, reach);
+    }
     glBufferData(GL_ARRAY_BUFFER, m.v.size() * sizeof(GVtx), m.v.data(), use);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * 4, m.i.data(), use);
     n = 0;
@@ -1991,6 +2074,7 @@ struct GpuMesh {
     n = 0;
     ch.clear();
     wall.clear();
+    occ.clear();
   }
   // Draws k instances of one family, whose data starts at byte `at` of the instance buffer.
   void instances(GLuint ivb, size_t at, int k, int fam, int lod) const {
@@ -2002,11 +2086,22 @@ struct GpuMesh {
             glEnableVertexAttribArray(a);
             glVertexAttribDivisor(a, 1);
           }
+#ifdef GAME_PORT
+          // the placements are described once, all reading one binding, which is all that has to change from one batch to the next
+          for (int a = 0; a < 4; a++) glVertexAttribFormat(5 + a, 4, GL_FLOAT, GL_FALSE, a * 16), glVertexAttribBinding(5 + a, 5);
+          glVertexAttribFormat(9, 1, GL_FLOAT, GL_FALSE, offsetof(InstV, def));
+          glVertexAttribBinding(9, 5);
+          glVertexBindingDivisor(5, 1);
+#endif
         }
         glBindVertexArray(vaoI);
+#ifdef GAME_PORT
+        glBindVertexBuffer(5, ivb, (GLintptr)at, sizeof(InstV));
+#else
         glBindBuffer(GL_ARRAY_BUFFER, ivb);
         for (int a = 0; a < 4; a++) glVertexAttribPointer(5 + a, 4, GL_FLOAT, 0, sizeof(InstV), (void *)(at + a * 16));
         glVertexAttribPointer(9, 1, GL_FLOAT, 0, sizeof(InstV), (void *)(at + offsetof(InstV, def)));
+#endif
         glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)q.n[lod], GL_UNSIGNED_INT, (void *)(size_t)(q.first[lod] * 4), k);
       }
   }
@@ -2301,11 +2396,14 @@ struct Renderer {
     mat4 x;
     vec4 tint;
     int def, thin;
+    bool pinned;
   };
   std::vector<Inst> insts;
   int thin = 0;  // thin: how many of a pixel's four samples to leave out, for things that stand in the way of the camera
   // Queue a mesh for this frame. tint.rgb multiplies car paint (tint.w > 0 turns it on); def is a row of the deformation texture, or -1.
-  void inst(const GpuMesh *m, const mat4 &x, vec4 tint = {1, 1, 1, 0}, int def = -1) { insts.push_back({m, x, tint, def, thin}); }
+  void inst(const GpuMesh *m, const mat4 &x, vec4 tint = {1, 1, 1, 0}, int def = -1) { insts.push_back({m, x, tint, def, thin, pinning}); }
+  bool pinning = false;  // what is queued now stands where it is until pinVer moves on
+  int pinVer = 0;        // counts what stopped standing: a lamp post knocked over
   // Uploads one vehicle's lattice for this frame (displacement of each node in the body frame, metres; node (i, j, k) is at index (i * LY + j) * LZ + k) and
   // returns the row to pass to inst(), or -1 when the frame is full.
   std::vector<vec4> defs;
@@ -2329,7 +2427,146 @@ struct Renderer {
     bulbs.clear();
   }  // farther away lampGlow in the shaders takes over
 
+#ifdef GAME_PORT
+  // The street and sky that shiny surfaces mirror (envAt), in two cubes: as seen from the street, and from high up. Working it out afresh for every pixel
+  // would cost more than the rest of the lighting, so it is baked here whenever the colours it is made of have moved.
+  static const int ENV_N = 128;
+  Prog envP;
+  GLuint envCube[2] = {}, envFb = 0;
+  // The lamps as flat street level gets them, drawn from above into a small map for every picture (FS_LAMPMAP). Street and sidewalk pixels look the light up
+  // there: walking their cell's list of lamps cost a phone's chip more than everything else those pixels do.
+  static const int LAMP_N = 256;
+  static constexpr float LAMP_SPAN = 96;  // metres on a side, most of it ahead of the camera
+  Prog lampP;
+  GLuint lampTex[2] = {}, lampFb = 0;
+  void lampMap(vec3 eye, vec3 fwd) {  // with the frame's uniforms and the lamps in place
+    if (!lampFb) {
+      lampP = makeProg("lamp map", VS_LAMPMAP, (std::string(GLSL_LAMP) + FS_LAMPMAP).c_str(), "", true);
+      glGenFramebuffers(1, &lampFb);
+      glBindFramebuffer(GL_FRAMEBUFFER, lampFb);
+      for (int k = 0; k < 2; k++) {
+        glActiveTexture(GL_TEXTURE0 + TU_LAMP_D + k);
+        lampTex[k] = makeTex(LAMP_N, LAMP_N, GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, nullptr);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, lampTex[k], 0);
+      }
+      const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+      glDrawBuffers(2, both);
+    }
+    const float texel = LAMP_SPAN / LAMP_N;
+    const vec3 mid = eye + norm(flat(fwd)) * (LAMP_SPAN / 3);
+    const vec3 map{floorf((mid.x - LAMP_SPAN / 2) / texel) * texel, floorf((mid.z - LAMP_SPAN / 2) / texel) * texel, 1 / LAMP_SPAN};  // corner x, z; moves by texels
+    glBindFramebuffer(GL_FRAMEBUFFER, lampFb);
+    glViewport(0, 0, LAMP_N, LAMP_N);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (fr.grid.w > 0) {
+      glDisable(GL_DEPTH_TEST);
+      glDisable(GL_CULL_FACE);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE);
+      common(lampP, eye, LAMP_N, LAMP_N);
+      lampP.v3("uMap", map);
+      glBindVertexArray(emptyVao);
+      glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)fr.grid.w);
+      glDisable(GL_BLEND);
+    }
+    for (Prog *p : {&scene[FM_GROUND], &low[FM_GROUND]}) p->use(), p->v3("uMap", map);
+    tex(TU_LAMP_D, GL_TEXTURE_2D, lampTex[0]);
+    tex(TU_LAMP_S, GL_TEXTURE_2D, lampTex[1]);
+  }
+  float envSeen[26] = {};
+  void makeEnv() {
+    envP = makeProg("street and sky", VS_FULL, FS_ENV);
+    glGenTextures(2, envCube);
+    for (int k = 0; k < 2; k++) {
+      tex(TU_ENV_LO + k, GL_TEXTURE_CUBE_MAP, envCube[k]);
+      glTexStorage2D(GL_TEXTURE_CUBE_MAP, 8, GL_R11F_G11F_B10F, ENV_N, ENV_N);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glGenFramebuffers(1, &envFb);
+  }
+  Prog pudP;
+  GLuint pudTex = 0, pudFb = 0;
+  void bakePuddles() {  // once, with the frame's uniforms in place
+    if (pudTex || pud.empty()) return;
+    const int w = 1024, h = 688;  // 18 cm to the texel
+    pudP = makeProg("puddles", VS_FULL, FS_PUDDLES);
+    glActiveTexture(GL_TEXTURE0 + TU_PUDDLES);
+    pudTex = makeTex(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &pudFb);
+    glBindFramebuffer(GL_FRAMEBUFFER, pudFb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pudTex, 0);
+    glViewport(0, 0, w, h);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    common(pudP, {0, 0, 0}, (float)w, (float)h);
+    glBindVertexArray(emptyVao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+  }
+  void bakeEnv() {  // with the frame's uniforms in place
+    float now[26];
+    int n = 0;
+    for (int i : {0, 1, 2, 3, 4, 16}) {
+      now[n++] = fr.pal[i].x, now[n++] = fr.pal[i].y, now[n++] = fr.pal[i].z;
+    }
+    now[n++] = fr.pal[16].w, now[n++] = fr.pal[5].x + fr.pal[5].y + fr.pal[5].z;
+    now[n++] = fr.sky.x, now[n++] = fr.sky.y, now[n++] = fr.sky.z;
+    now[n++] = fr.envA.w, now[n++] = fr.envB.y;
+    bool stale = false;
+    for (int i = 0; i < n; i++) stale |= fabsf(now[i] - envSeen[i]) > .004f + .02f * fabsf(envSeen[i]);
+    if (!stale) return;
+    memcpy(envSeen, now, sizeof envSeen);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glBindFramebuffer(GL_FRAMEBUFFER, envFb);
+    glViewport(0, 0, ENV_N, ENV_N);
+    common(envP, {0, 0, 0}, ENV_N, ENV_N);
+    glBindVertexArray(emptyVao);
+    for (int k = 0; k < 2; k++) {
+      envP.f("uY", k ? 40.f : 2.f);
+      for (int f = 0; f < 6; f++) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, envCube[k], 0);
+        envP.i("uFace", f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+      tex(TU_ENV_LO + k, GL_TEXTURE_CUBE_MAP, envCube[k]);
+      glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+    }
+  }
+#endif
+
+#ifdef GAME_PORT
+  // The scene's programs come in two kinds: the desktop's, and the phones' far cheaper ones (port/phone_glsl.h). Each kind is built when first wanted.
+  Prog sceneSet[2][FM_N], lowSet[2][FM_N];
+  bool phone = true;  // the kind wanted
+  int kind = -1;      // the kind in scene[] and low[]
+  void useScene(const std::function<void(float)> &show = [](float) {}) {
+    const int k = phone ? 1 : 0;
+    if (k == kind) return;
+    if (!sceneSet[k][0].id) {
+      static const char *fam[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE"};
+      const std::string fs = std::string(FS_SCENE) + GLSL_LAMP + FS_PHONE;
+      for (int f = 0; f < FM_N; f++) {
+        const std::string d = std::string(k ? "#define PHONE\n" : "") + "#define COLOUR\n#define " + fam[f] + "\n" + (f == FM_CUT ? LEAF_GLSL : "");
+        sceneSet[k][f] = makeProg(fam[f], VS_SCENE, fs.c_str(), d, k == 1);
+        if (f != FM_PANE) lowSet[k][f] = makeProg(fam[f], VS_SCENE, fs.c_str(), d + "#define LOW\n#define MIRROR\n", k == 1);
+        show(.1f + .05f * (f + 1));
+      }
+    }
+    for (int f = 0; f < FM_N; f++) scene[f] = sceneSet[k][f], low[f] = lowSet[k][f];
+    kind = k;
+  }
+#endif
+
   void init(const std::function<void(float)> &show) {  // show: told now and then how far it has come, 0 .. 1 of the whole start
+#ifdef GAME_PORT
+    useScene(show);
+#else
     static const char *fam[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE"};
     for (int f = 0; f < FM_N; f++) {
       std::string d = std::string("#define COLOUR\n#define ") + fam[f] + "\n" + (f == FM_CUT ? LEAF_GLSL : "");
@@ -2337,6 +2574,7 @@ struct Renderer {
       if (f != FM_PANE) low[f] = makeProg(fam[f], VS_SCENE, FS_SCENE, d + "#define LOW\n#define MIRROR\n");
       show(.1f + .05f * (f + 1));
     }
+#endif
     depth = makeProg("depth", VS_SCENE, "void main(){}", "", false, false);
     depthCut = makeProg("depth cut-out", VS_SCENE, FS_DEPTH, std::string("#define CUTDEPTH\n") + LEAF_GLSL, false, false);
     sky = makeProg("sky", VS_FULL, FS_SKY);
@@ -2355,6 +2593,9 @@ struct Renderer {
     post = makeProg("post", VS_FULL, FS_POST);
     ui = makeProg("ui", VS_UI, FS_UI, "", false, false);
     glGenVertexArrays(1, &emptyVao);
+#ifdef GAME_PORT
+    makeEnv();
+#endif
     makeWear();
     makeWaves();
     makeLeaves();
@@ -2830,9 +3071,13 @@ struct Renderer {
     p.v3("uCam", cam);
     p.v2("uRes", w, h);
   }
-  void full(Target &t) {
+  void full(Target &t, bool adds = false) {  // adds: the pass blends with what is there; otherwise it paints every pixel
     glBindFramebuffer(GL_FRAMEBUFFER, t.fb);
     glViewport(0, 0, t.w, t.h);
+#ifdef GAME_PORT
+    static const GLenum colour = GL_COLOR_ATTACHMENT0;
+    if (!adds) glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour);  // spares a tiled chip fetching it first
+#endif
     glBindVertexArray(emptyVao);
   }
 
@@ -2907,6 +3152,9 @@ struct Renderer {
       float d = len(vec3{l.p.x - eye.x, 0, l.p.z - eye.z}), f = 1 - smooth(R * .72f, R * .93f, d);
       if (f <= 0 || l.r <= 0) continue;
       l.c *= f;
+#ifdef GAME_PORT
+      if (phone && std::max({l.c.x, l.c.y, l.c.z}) < .1f) continue;  // too faint to see, and a phone pays for every lamp it lists
+#endif
       ord.push_back({d / l.r, i});
     }
     if (ord.size() > (size_t)LMAX) {
@@ -3021,6 +3269,10 @@ struct Renderer {
     };
     for (const GpuMesh *m : src) {
       if (!m->n || cu.out(m->c, m->h) || (maxD < 1e8f && gap(m->c, m->h) > maxD) || (veil && veil->hides(m->c, m->h))) continue;
+#ifdef GAME_PORT
+      int last[FM_N];  // of each family: the level of the last part taken from this mesh
+      std::fill(last, last + FM_N, -1);
+#endif
       for (auto &q : m->ch) {
         if (m->ch.size() > 1 && (cu.out(q.c, q.h) || (veil && veil->hides(q.c, q.h)))) continue;
         if (casts && casts->none(q.c, q.h)) continue;
@@ -3029,6 +3281,15 @@ struct Renderer {
         uint32_t n = q.n[l], at = q.first[l];
         if (!n) continue;
         auto &r = runs[q.fam];
+#ifdef GAME_PORT
+        // Parts left out between two taken at the same level are drawn along with them if they are small: they are off the picture or behind walls,
+        // and a few hundred triangles cost a phone less than another call to its driver.
+        const bool join = !r.empty() && r.back().vao == m->vao && last[q.fam] == l && at - (r.back().first + r.back().n) <= 1500;
+        last[q.fam] = l;
+        if (join)
+          r.back().n = at + n - r.back().first, r.back().d = std::min(r.back().d, d);
+        else
+#endif
         if (!r.empty() && r.back().vao == m->vao && r.back().first + r.back().n == at)
           r.back().n += n, r.back().d = std::min(r.back().d, d);
         else
@@ -3095,15 +3356,16 @@ struct Renderer {
     w.clear();
     veil.begin(vp);
     for (const GpuMesh *m : statics) {
-      if (m->wall.empty() || cu.out(m->c, m->h)) continue;
-      for (size_t i = 0; i < m->wall.size(); i += 3) {
-        const vec3 *p = &m->wall[i];
-        vec3 n = cross(p[1] - p[0], p[2] - p[0]), e = eye - p[0];
-        float f = dot(n, e);
-        if (f <= 0) continue;
-        vec3 c = (p[0] + p[1] + p[2]) / 3;
-        float d = std::max(4.f, len(c - eye) - .5f * sqrtf(len(n))), k = len(n) / (d * d);
-        if (k > .003f) w.push_back({k, p});
+      if (m->occ.empty() || cu.out(m->c, m->h)) continue;
+      const vec3 gap{std::max(0.f, fabsf(m->c.x - eye.x) - m->h.x), std::max(0.f, fabsf(m->c.y - eye.y) - m->h.y), std::max(0.f, fabsf(m->c.z - eye.z) - m->h.z)};
+      if (dot(gap, gap) >= m->occReach * m->occReach) continue;
+      for (size_t i = 0; i < m->occ.size(); i++) {
+        const GpuMesh::Occluder &o = m->occ[i];
+        const vec3 e = o.mid - eye;
+        const float q = dot(e, e);
+        if (q >= o.near2 || dot(o.n, eye) <= o.d) continue;  // too small from here, or seen from behind
+        const float d = std::max(4.f, sqrtf(q) - o.half), k = o.area / (d * d);
+        if (k > .003f) w.push_back({k, &m->wall[i * 3]});
       }
     }
     if (w.size() > 400) {
@@ -3113,15 +3375,16 @@ struct Renderer {
     for (auto &q : w) veil.wall(q.p);
     veil.finish();
   }
-  // Instances inside a view, grouped by mesh and detail. small and fine as in see(); whole things below these sizes go as well.
+  // Instances inside a view, grouped by mesh and detail. small and fine as in see(); whole things below these sizes go as well. pins: all of them (-1),
+  // only those that may move (0) or only those that stand still (1).
   std::vector<Batch> pick(const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1,
-                          const Casts *casts = nullptr) {
+                          const Casts *casts = nullptr, int pins = -1) {
     std::vector<Batch> o;
     static std::vector<InstV> by[LODS];
     for (size_t i = 0; i < insts.size();) {
       const GpuMesh *m = insts[i].m;
       for (; i < insts.size() && insts[i].m == m; i++) {
-        if (only >= 0 && insts[i].thin != only) continue;
+        if ((only >= 0 && insts[i].thin != only) || (pins >= 0 && insts[i].pinned != (pins == 1))) continue;
         const vec4 &s = sph[i];
         vec3 c{s.x, s.y, s.z};
         float d = std::max(0.f, len(c - eye) - s.w), sz = std::max(fine, small * d);
@@ -3157,7 +3420,7 @@ struct Renderer {
   struct Casc {
     mat4 M;
     vec3 at{1e9f, 0, 0}, sun;
-    int ver = -1, age = 0;
+    int ver = -1, age = 0, pin = -1;
   };
   Casc cs[CASC];
   static mat4 sunView(vec3 ctr, vec3 sn, float r) {  // orthographic, snapped to whole texels so that edges hold still while the camera moves
@@ -3192,6 +3455,18 @@ struct Renderer {
     glDisable(GL_CULL_FACE);
   }
 
+  void castList(const mat4 &vp, const std::vector<Batch> &list) {  // instances only, into the bound shadow map
+    for (int cut = 0; cut < 2; cut++) {
+      Prog &p = cut ? depthCut : depth;
+      p.use();
+      p.m("uVP", vp);
+      p.f("uGust", gTime);
+      for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_CUT})
+        if ((f == FM_CUT) == (cut == 1)) solidSides(f, false), play(list, f);
+    }
+    glDisable(GL_CULL_FACE);
+  }
+
   // ---- profiling, and the resolution the main loop should use ----------------
   // scale follows the GPU's own time: down in steps when a frame needs more than the budget, back up when there is plenty to spare.
   GLuint tq[4] = {};
@@ -3212,7 +3487,11 @@ struct Renderer {
         GLuint64 ns = 0;
         glGetQueryObjectui64v(tq[tqAt], GL_QUERY_RESULT, &ns);
         float ms = ns * 1e-6f;
+#ifdef GAME_PORT
+        if (ms > .05f && ms < 4000) {  // a phone can be many times too slow for what it was first asked to draw
+#else
         if (ms > .05f && ms < 400) {
+#endif
           gpuMs = gpuMs == 0 ? ms : lerp(gpuMs, ms, .2f);
           pace();
         }
@@ -3230,11 +3509,17 @@ struct Renderer {
       false;  // the last resort for slow graphics: coarser meshes sooner, no mirrored scene, no beams of light, no reflections of the screen on dry ground
   void pace() {
     if (dozing) calm = 0;
-    if (++calm < 12) return;
+    float least = .55f, step = .88f;
+    int settle = 12;
+#ifdef GAME_PORT
+    least = .45f;  // a phone's chip may start out many times too slow: go lower, and get there soon
+    if (gpuMs > budget * 1.6f) step = .75f, settle = 3;
+#endif
+    if (++calm < settle) return;
     float s = scale;
     if (gpuMs > budget) {
-      if (scale > .55f)
-        s = std::max(.55f, scale * .88f);
+      if (scale > least)
+        s = std::max(least, scale * step);
       else if (!lite && gpuMs > budget * 1.1f) {
         lite = true;
         calm = 0;
@@ -3256,6 +3541,9 @@ struct Renderer {
 
   void render(const View &v, vec3 focus, GLuint outFb, int outW, int outH) {
     STAGE(PREP);
+#ifdef GAME_PORT
+    useScene();
+#endif
     clockStart();
     mat4 P = mPersp(v.fov, (float)W / H, nearZ, farZ);
     vec3 fwd = norm(v.at - v.eye), upv = v.up;
@@ -3273,6 +3561,12 @@ struct Renderer {
     vec3 ls = norm(vec3{sun.x, std::max(sun.y, .055f), sun.z});
     if (len(ls - shSun) > .0005f) shSun = ls;
     const bool lit = sunCol.y > .002f;
+#ifdef GAME_PORT
+    // Phones keep what stands still (the props among it) in the kept layers of cascades 1 and 2, and draw into the far map nothing that moves at all.
+    const bool split = phone;
+#else
+    const bool split = false;
+#endif
     bool redo[CASC] = {true, false, false, false};
     int budget = 1;
     for (int c = 0; c < CASC; c++) {
@@ -3283,13 +3577,15 @@ struct Renderer {
       k.age++;
       bool moved = len(a - k.at) > .01f, far = len(a - k.at) > R[c] * .4f;
       if (c) {
-        redo[c] = lit && (far || ((moved || k.ver != statVer || len(k.sun - shSun) > 1e-6f) && k.age > WAIT[c]));
+        const bool stale = k.ver != statVer || (split && c < 3 && k.pin != pinVer);
+        redo[c] = lit && (far || ((moved || stale || len(k.sun - shSun) > 1e-6f) && k.age > WAIT[c]));
         if (c >= 2 && redo[c] && !far && budget-- <= 0) redo[c] = false;
       }
       if (redo[c]) {
         k.at = a;
         k.sun = shSun;
         k.ver = statVer;
+        k.pin = pinVer;
         k.age = 0;
         k.M = sunView(a, shSun, R[c]);
       }
@@ -3339,9 +3635,13 @@ struct Renderer {
 #else
     const Casts *const near0 = nullptr, *const near1 = nullptr;
 #endif
+    std::vector<Batch> inKept[2];
     if (lit)
-      for (int c = 0; c < 3; c++)
-        inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c), 1e9f, nullptr, -1, c == 0 ? near0 : c == 1 ? near1 : nullptr);
+      for (int c = 0; c < 3; c++) {
+        if (!(split && c == 2))
+          inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c), 1e9f, nullptr, -1, c == 0 ? near0 : c == 1 ? near1 : nullptr, split && c ? 0 : -1);
+        if (split && c && redo[c]) inKept[c - 1] = pick(Cull(fr.sh[c], false), v.eye, .004f, TX(c), 1e9f, nullptr, -1, nullptr, 1);
+      }
     glBindBuffer(GL_ARRAY_BUFFER, ivb);
     if (!iv.empty()) glBufferData(GL_ARRAY_BUFFER, iv.size() * sizeof(InstV), iv.data(), GL_STREAM_DRAW);
     tex(TU_DEF, GL_TEXTURE_2D, defTex);
@@ -3359,6 +3659,14 @@ struct Renderer {
     tex(TU_LDAT, GL_TEXTURE_2D, lDat);
     tex(TU_LIDX, GL_TEXTURE_2D, lIdx);
     tex(TU_REFL, GL_TEXTURE_2D, noise);
+#ifdef GAME_PORT
+    bakeEnv();
+    if (phone) {
+      bakePuddles();
+      tex(TU_PUDDLES, GL_TEXTURE_2D, pudTex);
+      lampMap(v.eye, fwd);
+    }
+#endif
 
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
@@ -3382,10 +3690,12 @@ struct Renderer {
           continue;
         }
         if (redo[c]) {
-          glBindFramebuffer(GL_FRAMEBUFFER, keepFb[c - 1]);
+          glBindFramebuffer(GL_FRAMEBUFFER, split && c == 2 ? smFb[c] : keepFb[c - 1]);
           glClear(GL_DEPTH_BUFFER_BIT);
           cast(M_, true, nullptr, TX(c));
+          if (split) castList(M_, inKept[c - 1]);
         }
+        if (split && c == 2) continue;
         if (c == 2 && !redo[2] && (farTurn = !farTurn)) continue;  // what moves more than fifty metres away may do so every other picture
         glBindFramebuffer(GL_READ_FRAMEBUFFER, keepFb[c - 1]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, smFb[c]);
@@ -3452,7 +3762,11 @@ struct Renderer {
       if (!q.rest) all.erase(std::find(all.begin(), all.end(), q.m));
     STAGE(MIRROR);
     if (mirror) {  // mirrored scene for the puddles; only the part of the screen that shows them is worth drawing
-      full(refl);
+      full(refl, true);  // only a rectangle of it is drawn over
+#ifdef GAME_PORT
+      static const GLenum depthOnly = GL_DEPTH_ATTACHMENT;
+      glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depthOnly);  // its depth is this pass's own affair
+#endif
       glEnable(GL_SCISSOR_TEST);
       glScissor(rc[0], rc[1], rc[2], rc[3]);
       glClearColor(0, 0, 0, 0);
@@ -3470,6 +3784,9 @@ struct Renderer {
       glDepthMask(GL_TRUE);
       glDisable(GL_BLEND);
       glDisable(GL_SCISSOR_TEST);
+#ifdef GAME_PORT
+      glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depthOnly);
+#endif
       tex(TU_REFL, GL_TEXTURE_2D, refl.tex);
     }
     // main view
@@ -3531,6 +3848,10 @@ struct Renderer {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, msFb);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hdr.fb);
     glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+#ifdef GAME_PORT
+    static const GLenum samplesOnly = GL_COLOR_ATTACHMENT0;
+    glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, &samplesOnly);  // averaged: a tiled chip need not write the samples out
+#endif
     // post
     vec3 sp = v.eye + sun * 100.f;
     const float *m = VP.m;
@@ -3599,7 +3920,7 @@ struct Renderer {
       lastEye = v.eye;
       lastHour = gEnv.hour;
       lastT = gTime;
-      full(eyeT);
+      full(eyeT, true);
       common(meter, v.eye, 1, 1);
       meter.f("uRate", cut ? 1.f : 1 - expf(-1.4f * dt));
       if (cut)
@@ -3633,13 +3954,17 @@ struct Renderer {
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
     for (int i = BL - 1; i > 0; i--) {
-      full(bloom[i - 1]);
+      full(bloom[i - 1], true);
       tex(TU_A, GL_TEXTURE_2D, bloom[i].tex);
       tri();
     }
     glDisable(GL_BLEND);
     STAGE(POST);
     glBindFramebuffer(GL_FRAMEBUFFER, outFb);
+#ifdef GAME_PORT
+    const GLenum out_ = outFb ? GL_COLOR_ATTACHMENT0 : GL_COLOR;
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &out_);
+#endif
     glViewport(0, 0, outW, outH);
     glBindVertexArray(emptyVao);
     common(post, v.eye, (float)outW, (float)outH);
@@ -28129,6 +28454,7 @@ struct World {
     if (q.broken) return;
     q.broken = true;
     q.brokenAt = gTime;
+    R.pinVer++;  // its shadow is in the kept maps
     for (int k = 0; k < q.nsol; k++) {
       Solid &s = sol[q.sol0 + k];
       s.y0 = 1e6f;
@@ -28541,11 +28867,19 @@ struct World {
         if (q.broken && gTime >= q.brokenAt) continue;
         vec3 d = q.p - eye;
         float L = len(d);
-        if (L > 210 || (PROPS[q.kind].h < 1.6f && L > 110) || (dot(d, fwd) < -30)) continue;
+        if (L > 210 || (PROPS[q.kind].h < 1.6f && L > 110)) continue;
+        const bool behind = dot(d, fwd) < -30;
+#ifdef GAME_PORT
+        if (behind && !R.phone) continue;  // phones keep the shadows of what stands behind the camera for when it turns round (Renderer::render)
+#else
+        if (behind) continue;
+#endif
         mat4 X = mAt(q.p, q.yaw);
+        R.pinning = true;
         if (propMesh[q.kind].n) R.inst(&propMesh[q.kind], X);
         if (propGlass[q.kind].n) R.inst(&propGlass[q.kind], X);
-        if (q.kind == PR_LAMP && gEnv.lamps()) R.lamp(xform(X, {2.32f, 7.7f, 0}));
+        R.pinning = false;
+        if (q.kind == PR_LAMP && gEnv.lamps() && !behind) R.lamp(xform(X, {2.32f, 7.7f, 0}));
       }
     }
     if (gEnv.lamps())

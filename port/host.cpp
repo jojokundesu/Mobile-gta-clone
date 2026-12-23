@@ -36,8 +36,11 @@ static void countedSource(GLuint sh, GLsizei n, const GLchar *const *part, const
       if (src.find(fam[k]) != std::string::npos) f = k;
     if (src.find("#define MIRROR") != std::string::npos) f += 6;
     const bool early = f != 4 && f < 6;  // those that drop pixels keep their order of things
-    src.insert(at + 12, " atomicCounterIncrement(uHits);");
-    std::string head = std::string(early ? "layout(early_fragment_tests) in;\n" : "") + "layout(binding=0, offset=" + std::to_string(f * 4) + ") uniform atomic_uint uHits;\n";
+    // and what the chip really runs: it shades in blocks of 2x2, the pixels of a block that the triangle misses included. Each live one of a block adds 12/(its live ones).
+    src.insert(at + 12, " atomicCounterIncrement(uHits); { float a_=gl_HelperInvocation?0.:1.; vec2 s_=1.-2.*vec2(ivec2(gl_FragCoord.xy)&1); float b_=a_+s_.x*dFdx(a_), c_=a_+s_.y*dFdy(a_), d_=b_+s_.y*dFdy(b_); "
+                        "int n_=int(12./clamp(a_+b_+c_+d_,1.,4.)+.5); for(int i_=0;i_<n_;i_++) atomicCounterIncrement(uQuad); }");
+    std::string head = std::string(early ? "layout(early_fragment_tests) in;\n" : "") + "layout(binding=0, offset=" + std::to_string(f * 4) + ") uniform atomic_uint uHits;\n" +
+                       "layout(binding=0, offset=" + std::to_string(48 + f * 4) + ") uniform atomic_uint uQuad;\n";
     src.insert(src.find("in vec3 vP;"), head);
   }
   const GLchar *p = src.c_str();
@@ -45,6 +48,31 @@ static void countedSource(GLuint sh, GLsizei n, const GLchar *const *part, const
   (void)len;
 }
 #define glShaderSource countedSource
+// DUMP=dir: the sources of every program, as given to the driver, into dir/N.vert and dir/N.frag (for a shader compiler elsewhere).
+static void dumpedLink(GLuint p) {
+  if (const char *dir = getenv("DUMP")) {
+    static int n = 0;
+    GLuint sh[4];
+    GLsizei count = 0;
+    glGetAttachedShaders(p, 4, &count, sh);
+    for (GLsizei i = 0; i < count; i++) {
+      GLint type = 0, len = 0;
+      glGetShaderiv(sh[i], GL_SHADER_TYPE, &type);
+      glGetShaderiv(sh[i], GL_SHADER_SOURCE_LENGTH, &len);
+      std::string src((size_t)len + 1, 0);
+      GLsizei got = 0;
+      glGetShaderSource(sh[i], len + 1, &got, &src[0]);
+      src.resize((size_t)got);
+      if (FILE *f = fopen((std::string(dir) + "/" + std::to_string(n) + (type == GL_VERTEX_SHADER ? ".vert" : ".frag")).c_str(), "w")) {
+        fputs(src.c_str(), f);
+        fclose(f);
+      }
+    }
+    n++;
+  }
+  glLinkProgram(p);
+}
+#define glLinkProgram dumpedLink
 #define glDrawElements countElements
 #define glDrawArrays countArrays
 #define glDrawElementsInstanced countInstanced
@@ -239,6 +267,18 @@ int main(int argc, char **argv) {
   };
   const double t0 = seconds();
   app.size(w, h, 60);
+  if (getenv("FULL")) R.phone = false;  // the desktop's scene shaders, to compare with
+  if (const char *f = getenv("PHONE_GLSL")) {  // the phone's shader from the file as it is now, to try changes without rebuilding
+    static std::string text;
+    if (FILE *in = fopen(f, "r")) {
+      for (int c; (c = fgetc(in)) != EOF;) text += (char)c;
+      fclose(in);
+    }
+    const size_t at = text.find("*FS_PHONE ="), a = text.find("R\"GLSL(", at), b = text.find(")GLSL\"", a);
+    if (at == std::string::npos || a == std::string::npos || b == std::string::npos) portFail("no FS_PHONE in PHONE_GLSL");
+    text = text.substr(a + 7, b - a - 7);
+    FS_PHONE = text.c_str();
+  }
   app.start(argv[1]);
   fprintf(stderr, "started in %.1f s; %s\n", seconds() - t0, glGetString(GL_RENDERER));
   // The display is drawn on the frame that follows a command, so that the picture is of the state the commands left.
@@ -306,7 +346,7 @@ int main(int argc, char **argv) {
       portShowRate(n != 0);
     else if (c == "prof" && sscanf(line, "%*s %d", &n) == 1) {
       static GLuint hits = 0;
-      const uint32_t zero[12] = {};
+      const uint32_t zero[24] = {};
       if (getenv("COUNT")) {
         if (!hits) glGenBuffers(1, &hits);
         glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, hits);
@@ -367,10 +407,14 @@ int main(int argc, char **argv) {
         glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, hits);
         if (const uint32_t *v = (const uint32_t *)glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof zero, GL_MAP_READ_BIT)) {
           static const char *name[12] = {"base", "ground", "wall", "rich", "cut", "pane", "mirror base", "mirror ground", "mirror wall", "mirror rich", "mirror cut", "-"};
-          double sum = 0;
+          double sum = 0, ran = 0;
           for (int i = 0; i < 12; i++)
-            if (v[i]) sum += v[i] / (double)n, fprintf(stderr, "  shaded %-14s %9.0f pixels  %.2f of the picture\n", name[i], v[i] / (double)n, v[i] / (double)n / (R.W * R.H));
-          fprintf(stderr, "  shaded in all       %9.0f pixels  %.2f of the picture\n", sum, sum / (R.W * R.H));
+            if (v[i]) {
+              const double k = v[i] / (double)n, q = v[12 + i] / 3.0 / n;  // invocations, helpers included
+              sum += k, ran += q;
+              fprintf(stderr, "  shaded %-14s %9.0f pixels  %.2f of the picture, %.2f with the blocks' others\n", name[i], k, k / (R.W * R.H), q / (R.W * R.H));
+            }
+          fprintf(stderr, "  shaded in all       %9.0f pixels  %.2f of the picture, %.2f with the blocks' others\n", sum, sum / (R.W * R.H), ran / (R.W * R.H));
           glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
         }
       }
