@@ -52,6 +52,7 @@
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#define STAGE(s) ((void)0)  // only the ports keep time
 #else
 #include "port/port.h"
 #endif
@@ -1485,6 +1486,26 @@ struct Cull {
   }
 };
 
+// Whether a box can put its shadow on anything in one of the views. Light travels along dir: a box outside a side of a view that going on in that direction
+// does not cross casts nothing into it.
+struct Casts {
+  const Cull *view[2];
+  int n;
+  vec3 dir;
+  bool none(vec3 c, vec3 h) const {
+    for (int v = 0; v < n; v++) {
+      const Cull &cu = *view[v];
+      bool out = false;
+      for (int i = 0; i < cu.n && !out; i++) {
+        const vec4 &q = cu.p[i];  // the margin: the shadow lookup reads a little to the side of the point it shades
+        out = q.x * c.x + q.y * c.y + q.z * c.z + q.w < -(fabsf(q.x) * h.x + fabsf(q.y) * h.y + fabsf(q.z) * h.z) - 1.f && q.x * dir.x + q.y * dir.y + q.z * dir.z <= 0;
+      }
+      if (!out) return false;
+    }
+    return true;
+  }
+};
+
 // What tall walls hide: a small picture of 1 / distance, drawn on the CPU from the big walls nearest the camera. Whatever lies wholly behind it is never sent
 // to the GPU.
 struct Veil {
@@ -1809,7 +1830,51 @@ static Cooked cook(const Mesh &m, float grain, bool lod = true) {
 }
 // The short form of cook() for the mesh of all that moves, which is made anew for every picture: one part per family, a single level, one box around
 // everything, and the memory is kept.
-static void brew(const Mesh &m, Cooked &o) {
+#ifdef GAME_PORT
+// Here the parts of a family are kept apart by the patch of ground they stand on, each with its own box, so that a view draws only the patches it can see.
+// Patches of 12 m, sixteen by sixteen, then again from the first: two that share a number only make a bigger box.
+static void brewPatches(const Mesh &m, const std::array<uint8_t, 256> &FAM, Cooked &o) {
+  const int P = 16, PN = FM_N * P * P;
+  const size_t nt = m.i.size() / 3;
+  static std::vector<uint16_t> key;
+  static uint32_t n[PN], at[PN];
+  static vec3 lo[PN], hi[PN];
+  key.resize(nt);
+  memset(n, 0, sizeof n);
+  for (size_t t = 0; t < nt; t++) {
+    const Vtx &a = m.v[m.i[t * 3]];
+    const int k = (FAM[a.m[0]] * P + ((int)floorf(a.p.z / 12) & (P - 1))) * P + ((int)floorf(a.p.x / 12) & (P - 1));
+    key[t] = (uint16_t)k;
+    if (!n[k]) lo[k] = hi[k] = a.p;
+    n[k] += 3;
+    for (int j = 0; j < 3; j++) {
+      const vec3 &p = m.v[m.i[t * 3 + j]].p;
+      lo[k] = {std::min(lo[k].x, p.x), std::min(lo[k].y, p.y), std::min(lo[k].z, p.z)};
+      hi[k] = {std::max(hi[k].x, p.x), std::max(hi[k].y, p.y), std::max(hi[k].z, p.z)};
+    }
+  }
+  uint32_t first = 0;
+  for (int k = 0; k < PN; k++) {
+    at[k] = first;
+    if (!n[k]) continue;
+    Chunk c{};
+    c.c = (lo[k] + hi[k]) * .5f;
+    c.h = (hi[k] - lo[k]) * .5f + vec3{.2f, .2f, .2f};  // what the wind stirs may lean out a little
+    c.fam = (Fam)(k / (P * P));
+    for (int l = 0; l < LODS; l++) {
+      c.first[l] = first;
+      c.n[l] = n[k];
+    }
+    o.ch.push_back(c);
+    first += n[k];
+  }
+  for (size_t t = 0; t < nt; t++) {
+    memcpy(&o.i[at[key[t]]], &m.i[t * 3], 12);
+    at[key[t]] += 3;
+  }
+}
+#endif
+static void brew(const Mesh &m, Cooked &o, bool patches = false) {
   static const std::array<uint8_t, 256> FAM = [] {
     std::array<uint8_t, 256> t;
     for (int i = 0; i < 256; i++) t[i] = famOf((uint8_t)i);
@@ -1835,6 +1900,14 @@ static void brew(const Mesh &m, Cooked &o) {
       hi[j] = std::max(hi[j], p[j]);
     }
   }
+#ifdef GAME_PORT
+  if (patches) {
+    o.lo = {lo[0], lo[1], lo[2]};
+    o.hi = {hi[0], hi[1], hi[2]};
+    brewPatches(m, FAM, o);
+    return;
+  }
+#endif
   uint32_t n[FM_N] = {}, at[FM_N] = {};
   for (size_t t = 0; t < nt; t++) n[FAM[m.v[m.i[t * 3]].m[0]]] += 3;
   for (int f = 1; f < FM_N; f++) at[f] = at[f - 1] + n[f - 1];
@@ -1901,10 +1974,10 @@ struct GpuMesh {
     n = 0;
     for (auto &q : ch) n += (GLsizei)q.n[0];
   }
-  void upload(const Mesh &m, bool dyn = false) {
+  void upload(const Mesh &m, bool dyn = false, bool patches = false) {  // patches: the parts of a mesh that spreads over the town are kept apart
     if (!dyn) return commit(cook(m, 0));
     static Cooked o;
-    brew(m, o);
+    brew(m, o, patches);
     commit(o, true);
   }  // small things that move or repeat; tiles are cooked with a grain
   void free() {
@@ -1957,7 +2030,11 @@ static GLuint makeTex(int w, int h, GLenum ifmt, GLenum fmt, GLenum type, const 
 static void mips() {
   glGenerateMipmap(GL_TEXTURE_2D);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+#ifdef GAME_PORT
+  glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 4);  // eight costs a phone's chip dearly on the ground and looks the same there
+#else
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8);
+#endif
 }
 
 struct View {
@@ -2930,11 +3007,13 @@ struct Renderer {
   struct Run {
     GLuint vao;
     uint32_t first, n;
+    float d;  // from the eye
   };
   std::vector<Run> runs[FM_N];
   // Collects the index ranges of whatever a view can see, one list per family, neighbours joined. Detail finer than fine metres, or than small times its
   // distance from eye, is left out.
-  void see(const Cull &cu, const std::vector<const GpuMesh *> &src, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr) {
+  void see(const Cull &cu, const std::vector<const GpuMesh *> &src, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr,
+           bool nearFirst = false, const Casts *casts = nullptr) {
     for (auto &r : runs) r.clear();
     auto gap = [&](vec3 c, vec3 h) {
       vec3 d{std::max(0.f, fabsf(c.x - eye.x) - h.x), std::max(0.f, fabsf(c.y - eye.y) - h.y), std::max(0.f, fabsf(c.z - eye.z) - h.z)};
@@ -2944,16 +3023,22 @@ struct Renderer {
       if (!m->n || cu.out(m->c, m->h) || (maxD < 1e8f && gap(m->c, m->h) > maxD) || (veil && veil->hides(m->c, m->h))) continue;
       for (auto &q : m->ch) {
         if (m->ch.size() > 1 && (cu.out(q.c, q.h) || (veil && veil->hides(q.c, q.h)))) continue;
-        int l = level(std::max(fine, small * gap(q.c, q.h)));
+        if (casts && casts->none(q.c, q.h)) continue;
+        const float d = gap(q.c, q.h);
+        int l = level(std::max(fine, small * d));
         uint32_t n = q.n[l], at = q.first[l];
         if (!n) continue;
         auto &r = runs[q.fam];
         if (!r.empty() && r.back().vao == m->vao && r.back().first + r.back().n == at)
-          r.back().n += n;
+          r.back().n += n, r.back().d = std::min(r.back().d, d);
         else
-          r.push_back({m->vao, at, n});
+          r.push_back({m->vao, at, n, d});
       }
     }
+#ifdef GAME_PORT
+    if (nearFirst)  // what is near hides what is far: drawn in this order, the chip shades fewer pixels that are painted over again
+      for (auto &r : runs) std::stable_sort(r.begin(), r.end(), [](const Run &a, const Run &b) { return a.d < b.d; });
+#endif
   }
   static int level(float size) {
     int l = 0;
@@ -3029,7 +3114,8 @@ struct Renderer {
     veil.finish();
   }
   // Instances inside a view, grouped by mesh and detail. small and fine as in see(); whole things below these sizes go as well.
-  std::vector<Batch> pick(const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1) {
+  std::vector<Batch> pick(const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1,
+                          const Casts *casts = nullptr) {
     std::vector<Batch> o;
     static std::vector<InstV> by[LODS];
     for (size_t i = 0; i < insts.size();) {
@@ -3039,7 +3125,7 @@ struct Renderer {
         const vec4 &s = sph[i];
         vec3 c{s.x, s.y, s.z};
         float d = std::max(0.f, len(c - eye) - s.w), sz = std::max(fine, small * d);
-        if (s.w * 2 < sz || d > maxD || cu.out(c, s.w) || (veil && veil->hides(c, {s.w, s.w, s.w}))) continue;
+        if (s.w * 2 < sz || d > maxD || cu.out(c, s.w) || (veil && veil->hides(c, {s.w, s.w, s.w})) || (casts && casts->none(c, {s.w, s.w, s.w}))) continue;
         const Inst &q = insts[i];
         InstV v{};
         for (int r = 0; r < 3; r++)
@@ -3083,13 +3169,13 @@ struct Renderer {
     L.m[13] -= fmodf(o.y, tx);
     return mOrtho(-r, r, -r, r, 1, D * 2 + 60) * L;
   }
-  void cast(const mat4 &vp, bool still_, const std::vector<Batch> *moving, float fine) {
+  void cast(const mat4 &vp, bool still_, const std::vector<Batch> *moving, float fine, const Casts *casts = nullptr) {
     Cull cu(vp, false);
     static std::vector<const GpuMesh *> dy;
     dy = {&dyn};
     for (int k = 0; k < 2; k++) {
       if (k ? !moving : !still_) continue;
-      see(cu, k ? dy : statics, {0, 0, 0}, 0, k ? 0 : fine);
+      see(cu, k ? dy : statics, {0, 0, 0}, 0, k ? 0 : fine, 1e9f, nullptr, false, casts);
       for (int cut = 0; cut < 2; cut++) {
         Prog &p = cut ? depthCut : depth;
         p.use();
@@ -3169,6 +3255,7 @@ struct Renderer {
   }
 
   void render(const View &v, vec3 focus, GLuint outFb, int outW, int outH) {
+    STAGE(PREP);
     clockStart();
     mat4 P = mPersp(v.fov, (float)W / H, nearZ, farZ);
     vec3 fwd = norm(v.at - v.eye), upv = v.up;
@@ -3229,9 +3316,32 @@ struct Renderer {
     for (auto &q : insts) any |= q.thin > 0;
     if (any)
       for (int k = 0; k < 3; k++) inThin[k] = pick(view, v.eye, px, 0, 1e9f, nullptr, k + 1);
-    if (mirror) inMirror = pick(Cull(RVP, true), rcam, px * 3, 0, 130);
+#ifdef GAME_PORT
+    // Only the rectangle that shows the puddles is drawn, so only what can appear in it is sent: a view cropped to it, a pixel wider on each side.
+    mat4 crop = RVP;
+    if (mirror) {
+      const float x0 = 2.f * (rc[0] - 1) / refl.w - 1, x1 = 2.f * (rc[0] + rc[2] + 1) / refl.w - 1, y0 = 2.f * (rc[1] - 1) / refl.h - 1,
+                  y1 = 2.f * (rc[1] + rc[3] + 1) / refl.h - 1;
+      for (int i = 0; i < 4; i++) {
+        crop.m[i * 4] = (2 * RVP.m[i * 4] - (x0 + x1) * RVP.m[i * 4 + 3]) / (x1 - x0);
+        crop.m[i * 4 + 1] = (2 * RVP.m[i * 4 + 1] - (y0 + y1) * RVP.m[i * 4 + 3]) / (y1 - y0);
+      }
+    }
+    const Cull mirrorView(crop, true);
+#else
+    const Cull mirrorView(RVP, true);
+#endif
+    if (mirror) inMirror = pick(mirrorView, rcam, px * 3, 0, 130);
+#ifdef GAME_PORT
+    // The shadows that are drawn anew for every picture need only what can cast onto something that is seen, on the screen or in the puddles.
+    const Casts seen0{{&view, &mirrorView}, mirror ? 2 : 1, cs[0].sun * -1.f}, seen1{{&view, &mirrorView}, mirror ? 2 : 1, cs[1].sun * -1.f};
+    const Casts *const near0 = &seen0, *const near1 = &seen1;
+#else
+    const Casts *const near0 = nullptr, *const near1 = nullptr;
+#endif
     if (lit)
-      for (int c = 0; c < 3; c++) inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c));
+      for (int c = 0; c < 3; c++)
+        inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c), 1e9f, nullptr, -1, c == 0 ? near0 : c == 1 ? near1 : nullptr);
     glBindBuffer(GL_ARRAY_BUFFER, ivb);
     if (!iv.empty()) glBufferData(GL_ARRAY_BUFFER, iv.size() * sizeof(InstV), iv.data(), GL_STREAM_DRAW);
     tex(TU_DEF, GL_TEXTURE_2D, defTex);
@@ -3255,6 +3365,7 @@ struct Renderer {
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
     glDepthFunc(GL_LEQUAL);
+    STAGE(SHADOW);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(1.6f, 2.f);
     glEnable(GL_DEPTH_CLAMP);
@@ -3267,7 +3378,7 @@ struct Renderer {
           if (!redo[c]) continue;
           glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
           glClear(GL_DEPTH_BUFFER_BIT);
-          cast(M_, true, c ? nullptr : &inSh[0], TX(c));
+          cast(M_, true, c ? nullptr : &inSh[0], TX(c), c ? nullptr : near0);
           continue;
         }
         if (redo[c]) {
@@ -3280,7 +3391,7 @@ struct Renderer {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, smFb[c]);
         glBlitFramebuffer(0, 0, SM, SM, 0, 0, SM, SM, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
-        cast(M_, false, &inSh[c], 0);
+        cast(M_, false, &inSh[c], 0, c == 1 ? near1 : nullptr);  // the far one is kept for two pictures, so it gets all
       }
     if (raining && (len(ra - roofAt) > .1f || roofVer != statVer)) {
       roofAt = ra;
@@ -3339,6 +3450,7 @@ struct Renderer {
     all.push_back(&dyn);
     for (auto &q : fades)
       if (!q.rest) all.erase(std::find(all.begin(), all.end(), q.m));
+    STAGE(MIRROR);
     if (mirror) {  // mirrored scene for the puddles; only the part of the screen that shows them is worth drawing
       full(refl);
       glEnable(GL_SCISSOR_TEST);
@@ -3346,7 +3458,7 @@ struct Renderer {
       glClearColor(0, 0, 0, 0);
       glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
       glEnable(GL_CLIP_DISTANCE0);
-      see(Cull(RVP, true), all, rcam, px * 3, 0, 260);
+      see(mirrorView, all, rcam, px * 3, 0, 260, nullptr, true);
       float w = (float)refl.w, h = (float)refl.h;
       opaque(low, RVP, rcam, w, h, inMirror);
       glDisable(GL_CLIP_DISTANCE0);
@@ -3361,13 +3473,14 @@ struct Renderer {
       tex(TU_REFL, GL_TEXTURE_2D, refl.tex);
     }
     // main view
+    STAGE(SCENE);
     const float fw = (float)W, fh = (float)H;
     glBindFramebuffer(GL_FRAMEBUFFER, msFb);
     glViewport(0, 0, W, H);
     glClearColor(0, 0, 0, 0);
     glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
     glEnable(GL_MULTISAMPLE);
-    see(view, all, v.eye, px, 0, 1e9f, &veil);
+    see(view, all, v.eye, px, 0, 1e9f, &veil, true);
     opaque(scene, VP, v.eye, fw, fh, inMain);
     if (!fades.empty()) {
       static const GLbitfield some[] = {0, 1, 9, 11, 15};
@@ -3375,7 +3488,7 @@ struct Renderer {
       for (auto &q : fades) {
         const GLbitfield b = some[(int)(q.k * 4 + .5f)];
         glSampleMaski(0, q.rest ? 15 & ~b : b);
-        see(view, {q.m}, v.eye, px, 0, 1e9f, &veil);
+        see(view, {q.m}, v.eye, px, 0, 1e9f, &veil, true);
         opaque(scene, VP, v.eye, fw, fh, {});
       }
       glDisable(GL_SAMPLE_MASK);
@@ -3425,6 +3538,7 @@ struct Renderer {
     vec3 c = xform(VP, sp);
     vec3 ss{0, 0, 0};
     if (cw > 0 && sunCol.x > .3f) ss = {c.x / cw * .5f + .5f, c.y / cw * .5f + .5f, sat(dot(fwd, sun) * 2.f - .4f) * sat(sunCol.x)};
+    STAGE(SSR);
     glDisable(GL_DEPTH_TEST);
     auto tri = [] { glDrawArrays(GL_TRIANGLES, 0, 3); };
     full(zT);
@@ -3459,6 +3573,7 @@ struct Renderer {
       tri();
       glDisable(GL_BLEND);
     }
+    STAGE(AIR);
     if (!air_.empty() && !lite) {
       full(airT);
       common(air, v.eye, (float)airT.w, (float)airT.h);
@@ -3477,6 +3592,7 @@ struct Renderer {
       glDisable(GL_BLEND);
       tex(TU_A, GL_TEXTURE_2D, hdr.tex);
     }
+    STAGE(METER);
     {
       const bool cut = len(v.eye - lastEye) > 12 || fabsf(gEnv.hour - lastHour) > .2f;
       const float dt = clampf(gTime - lastT, 0, .1f);
@@ -3495,6 +3611,7 @@ struct Renderer {
       glDisable(GL_BLEND);
       tex(TU_METER, GL_TEXTURE_2D, eyeT.tex);
     }
+    STAGE(AO);
     full(aoT);
     common(ao, v.eye, (float)aoT.w, (float)aoT.h);
     ao.m("uP", P);
@@ -3504,6 +3621,7 @@ struct Renderer {
     tex(TU_A, GL_TEXTURE_2D, aoT.tex);
     blur.v3("uSunS", ss);
     tri();
+    STAGE(BLOOM);
     down.use();
     for (int i = 0; i < BL; i++) {
       full(bloom[i]);
@@ -3520,6 +3638,7 @@ struct Renderer {
       tri();
     }
     glDisable(GL_BLEND);
+    STAGE(POST);
     glBindFramebuffer(GL_FRAMEBUFFER, outFb);
     glViewport(0, 0, outW, outH);
     glBindVertexArray(emptyVao);
@@ -73883,7 +74002,7 @@ struct Game {
       R.thin = 0;
       R.light(v.at, {1, 1, 1}, 30);
       R.parts.assign(3, PartV());
-      R.dyn.upload(m, true);
+      R.dyn.upload(m, true, true);
       R.render(v, v.at, fb, pw, ph);
     }
     ui.begin(pw, ph);
@@ -74190,11 +74309,13 @@ struct Game {
     if (mode == REPLAY || mode == PAUSE) memset(in.hit, 0, sizeof in.hit);
     in.any = false;
     in.mx = in.my = 0;
+    STAGE(STREAM);
     if (mode != REPLAY) W.stream(mode == TITLE ? front.focus : hero.p, hero.v);
     return v;
   }
   void frame(float dt, GLuint fb, int pw, int ph, float scale) {
     dt = std::min(dt, .05f);
+    STAGE(SIM);
     View v = advance(dt);
     mix();
     draw(v, dt, fb, pw, ph, scale);
@@ -74203,8 +74324,10 @@ struct Game {
     R.resize(std::max(64, (int)(pw * scale)), std::max(64, (int)(ph * scale)));
     R.insts.clear();
     R.lights.clear();
+    STAGE(SCENERY);
     W.draw(v.eye, norm(v.at - v.eye));
     lanternLights(v.eye);
+    STAGE(MESH);
     static Mesh m;
     m.clear();
     MB b(&m);
@@ -74220,9 +74343,10 @@ struct Game {
     traffic.drawSignals(b, v.eye);
     harbor.draw(b, v);
     missions.draw(b, s, v);
-    R.dyn.upload(m, true);
+    R.dyn.upload(m, true, true);
     fx.emitQuads(v);
     R.render(v, s.pos + vec3{0, .8f, 0}, fb, pw, ph);
+    STAGE(UI);
     front.paint(mode == PLAY, mode == REPLAY, s, v, dt, fb, pw, ph);
   }
 };

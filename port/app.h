@@ -20,6 +20,11 @@ struct App {
   double countedAt = 0;
   int counted = 0;
   float fps = 0;
+  // "show frame rate" also tells what a picture costs: the processor's time for every one, and, one picture in ninety, the time of every stage, with the
+  // graphics chip made to finish after each.
+  float cpuMs = 0, stageMs[PS_N] = {};
+  int probeIn = 30;
+  std::string chip;
 
   // ---- the port's own two settings, in a file beside the saved game ----
   void load() {
@@ -113,6 +118,7 @@ struct App {
     dir = d;
     load();
     saves.open(dir);  // takes over the options of the saved game
+    if (const GLubyte *r = glGetString(GL_RENDERER)) chip = (const char *)r;
     game.init([this](float k) { loading(k); });
     game.warm(0, pw, ph, scale, [this](float k) { loading(.95f + .05f * k); });
     game.in = Input();
@@ -129,11 +135,21 @@ struct App {
     const bool idle = game.mode == Game::PAUSE && t0 - touched > 15;  // a menu nobody touches needs no sixty pictures a second
     R.dozing = idle || quality != 0;
     ears.away = false;
+    const bool probe = rate && !idle && game.mode == Game::PLAY && --probeIn <= 0;
+    if (probe) R.dozing = true;  // nor should this one's time change what the game draws
+    if (probe) {
+      glFinish();
+      portProf.clear();
+      portProf.finish = true;
+    }
+    const double c0 = PortProf::clock(CLOCK_THREAD_CPUTIME_ID);
     game.frame(dt, 0, pw, ph, scale * R.scale);
     touch.seen();
+    if (!probe) cpuMs += ((float)((PortProf::clock(CLOCK_THREAD_CPUTIME_ID) - c0) * 1000) - cpuMs) * .1f;
     double t = portNow(), due = t + pace.wait(t);
     if (half) due = std::max(due, shownAt + 1.0 / 30 - .004);
     if (idle) due = std::max(due, shownAt + .05);
+    STAGE(SWAP);
     if (due > t) {
       glFlush();
       if (t = portNow(); t < due) usleep((useconds_t)((due - t) * 1e6));
@@ -142,7 +158,13 @@ struct App {
     portSwap();
     const double now_ = portNow();
     pace.shown(t, now_);
-    if (shownAt > 0) judge(now_ - shownAt, idle);
+    portProf.mark(-1);
+    if (probe) {
+      portProf.finish = false;
+      for (int i = 0; i < PS_N; i++) stageMs[i] = (float)(portProf.wall[i] * 1000);
+      probeIn = 90;
+    }
+    if (shownAt > 0) judge(now_ - shownAt, idle || probe);
     shownAt = now_;
     counted++;
     if (now_ - countedAt >= .5) {
@@ -152,7 +174,18 @@ struct App {
     }
   }
   void readout() const {
-    if (rate) ink.text(FN_CAPS, 13, ink.W * .5f, ink.H - 9, Ink::C(0xffffff, .8f), fmt("%.0f FPS   %d x %d", fps, R.W, R.H), 0, Hud::ol(1.6f));
+    if (!rate) return;
+    static const char *const MODE[] = {"AUTO", "BATTERY SAVER", "SMOOTH", "SHARP"};
+    auto line = [](int up, const std::string &text) { ink.text(FN_CAPS, 13, ink.W * .5f, ink.H - 9 - up * 15.f, Ink::C(0xffffff, .85f), text, 0, Hud::ol(1.6f)); };
+    float all = 0;
+    for (int i = PS_SHADOW; i <= PS_UI; i++) all += stageMs[i];
+    line(all > 0 ? 3 : 0, fmt("%.0f FPS   %d x %d on %d x %d   %s%s%s", fps, R.W, R.H, pw, ph, MODE[quality], R.lite && quality != 1 ? ", less detail" : "",
+                              half && quality != 1 ? ", at most 30" : ""));
+    if (all <= 0) return;
+    line(2, chip);
+    line(1, fmt("graphics ms: shadows %.0f  mirror %.0f  scene %.0f  effects %.0f  grade %.0f  screen %.0f", stageMs[PS_SHADOW], stageMs[PS_MIRROR],
+                stageMs[PS_SCENE], stageMs[PS_SSR] + stageMs[PS_AIR] + stageMs[PS_METER] + stageMs[PS_AO] + stageMs[PS_BLOOM], stageMs[PS_POST], stageMs[PS_UI]));
+    line(0, fmt("processor ms %.0f   chip's own clock ms %.0f", cpuMs, R.gpuMs));
   }
 
   // Writes the game down now: a phone may end an app in the background without another word.

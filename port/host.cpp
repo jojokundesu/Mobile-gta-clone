@@ -5,6 +5,49 @@
 // Script, one command a line (positions in pixels): frames N | sim N (the same without drawing) | shot FILE.ppm | down ID X Y | move ID X Y
 // | up ID | tap X Y | back | log | at X Y Z (put the player there, on foot: world metres) | seat N (into the nearest car 0, motorbike 1, bicycle 2) | arm (every weapon) | talk (start a conversation)
 #define GAME_PORT 1
+#include "port.h"
+
+// What each stage of a picture asks of the chip, counted here on its way out (see prof.h).
+#include <unordered_map>
+static GLuint gVao = 0;
+static std::unordered_map<GLuint, int> gVaoKind;  // filled by the "prof" command: what each vertex array holds
+static long gByKind[PS_N][8][2];
+static inline void countDraw(long n) {
+  if (portProf.now < 0) return;
+  portProf.calls[portProf.now]++, portProf.tris[portProf.now] += n / 3;
+  auto k = gVaoKind.find(gVao);
+  const int kind = k == gVaoKind.end() ? 7 : k->second;
+  gByKind[portProf.now][kind][0]++, gByKind[portProf.now][kind][1] += n / 3;
+}
+static inline void countBind(GLuint v) { gVao = v; glBindVertexArray(v); }
+#define glBindVertexArray countBind
+static inline void countElements(GLenum m, GLsizei n, GLenum t, const void *p) { countDraw(n); glDrawElements(m, n, t, p); }
+static inline void countArrays(GLenum m, GLint f, GLsizei n) { countDraw(n); glDrawArrays(m, f, n); }
+static inline void countInstanced(GLenum m, GLsizei n, GLenum t, const void *p, GLsizei k) { countDraw((long)n * k); glDrawElementsInstanced(m, n, t, p, k); }
+// COUNT=1: every scene shader counts the pixels it shades, one counter a family (mirror image: six further on).
+static void countedSource(GLuint sh, GLsizei n, const GLchar *const *part, const GLint *len) {
+  std::string src;
+  for (GLsizei i = 0; i < n; i++) src += part[i];
+  const size_t at = src.find("void main(){");
+  if (getenv("COUNT") && src.find("#define COLOUR") != std::string::npos && src.find("oC=") != std::string::npos && at != std::string::npos) {
+    static const char *fam[6] = {"#define P_BASE", "#define P_GROUND", "#define P_WALL", "#define P_RICH", "#define P_CUT", "#define P_PANE"};
+    int f = 0;
+    for (int k = 0; k < 6; k++)
+      if (src.find(fam[k]) != std::string::npos) f = k;
+    if (src.find("#define MIRROR") != std::string::npos) f += 6;
+    const bool early = f != 4 && f < 6;  // those that drop pixels keep their order of things
+    src.insert(at + 12, " atomicCounterIncrement(uHits);");
+    std::string head = std::string(early ? "layout(early_fragment_tests) in;\n" : "") + "layout(binding=0, offset=" + std::to_string(f * 4) + ") uniform atomic_uint uHits;\n";
+    src.insert(src.find("in vec3 vP;"), head);
+  }
+  const GLchar *p = src.c_str();
+  glShaderSource(sh, 1, &p, nullptr);
+  (void)len;
+}
+#define glShaderSource countedSource
+#define glDrawElements countElements
+#define glDrawArrays countArrays
+#define glDrawElementsInstanced countInstanced
 #include "../gridlock.cpp"
 #include "app.h"
 
@@ -14,6 +57,51 @@
 #include <unistd.h>
 
 static double gClock = 0;  // a picture every 1/60 s, however long it takes to draw
+
+// "sample on" ... "sample off FILE": where the main thread's processor time goes, a look every half millisecond of it
+#include <dlfcn.h>
+#include <sys/syscall.h>
+static std::vector<void *> gSample;
+static void onSample(int) {
+  void *bt[32];
+  const int n = backtrace(bt, 32);
+  if (gSample.size() + n + 1 < gSample.capacity()) {
+    gSample.push_back((void *)(intptr_t)n);
+    for (int i = 0; i < n; i++) gSample.push_back(bt[i]);
+  }
+}
+static void sampling(bool on, const char *file) {
+  static timer_t t;
+  if (on) {
+    gSample.reserve(1 << 22);
+    void *prime[2];
+    backtrace(prime, 2);
+    signal(SIGPROF, onSample);
+    sigevent e{};
+    e.sigev_notify = SIGEV_THREAD_ID;
+    e.sigev_signo = SIGPROF;
+    e._sigev_un._tid = (pid_t)syscall(SYS_gettid);
+    timer_create(CLOCK_THREAD_CPUTIME_ID, &e, &t);
+    itimerspec it{{0, 500000}, {0, 500000}};
+    timer_settime(t, 0, &it, nullptr);
+    return;
+  }
+  timer_delete(t);
+  FILE *f = fopen(file, "w");
+  for (size_t i = 0; i < gSample.size();) {
+    const int n = (int)(intptr_t)gSample[i++];
+    for (int k = 0; k < n; k++) {
+      Dl_info d{};
+      dladdr(gSample[i + k], &d);
+      const char *lib = d.dli_fname ? strrchr(d.dli_fname, '/') : nullptr;
+      fprintf(f, "%s:%lx ", lib ? lib + 1 : d.dli_fname ? d.dli_fname : "?", (unsigned long)((char *)gSample[i + k] - (char *)d.dli_fbase));
+    }
+    fprintf(f, "\n");
+    i += n;
+  }
+  fclose(f);
+  gSample.clear();
+}
 static double portNow() { return gClock; }
 static EGLDisplay gDisplay;
 static EGLSurface gSurface;
@@ -77,6 +165,7 @@ static void context(int w, int h) {
   const EGLint size[] = {EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE};
   gSurface = eglCreatePbufferSurface(gDisplay, config, size);
   if (!eglMakeCurrent(gDisplay, gSurface, gSurface, c)) portFail("cannot use the context");
+  if (getenv("EXTENSIONS")) fprintf(stderr, "%s\n%s\n", glGetString(GL_VERSION), glGetString(GL_EXTENSIONS));
   portProbe();
   portCaps.lowMemory = getenv("LOWMEM") != nullptr;
   if (!portCaps.floatTargets) portFail("no float render targets");
@@ -180,12 +269,17 @@ int main(int argc, char **argv) {
       if (Touch::Finger *f = touch.find(id)) touch.end(id, f->x, f->y);
     } else if (c == "sim" && sscanf(line, "%*s %d", &n) == 1) {
       // the world and the flat display move on; the 3D picture is left out, which is where the time goes without a graphics chip
+      timespec c0, c1;
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
       for (int i = 0; i < n; i++) {
         const View v = game.advance(1.f / 60);
         front.paint(game.mode == Game::PLAY, game.mode == Game::REPLAY, game.shown, v, 1.f / 60, 0, w, h);
         touch.seen();
         gClock += 1.0 / 60;
       }
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+      if (n >= 100) fprintf(stderr, "sim: %.2f ms of one core for each sixtieth of the game (two ticks and the flat display)\n",
+                            ((c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) * 1e-6) / n);
       picture();
     } else if (c == "tap" && sscanf(line, "%*s %f %f", &x, &y) == 2) {
       touch.begin(99, x * k, y * k);
@@ -193,9 +287,94 @@ int main(int argc, char **argv) {
       picture();
     } else if (c == "back")
       touch.tap(pad::ESC);
-    else if (c == "talk")
+    else if (c == "sample" && sscanf(line, "%*s %199s", arg) == 1) {
+      if (!strcmp(arg, "on")) sampling(true, nullptr);
+      else sampling(false, arg);
+    } else if (c == "talk")
       missions.talk(0, {{C_MINA, "A first thing to say, with a button to go on."}, {C_MINA, "And a second one."}});
-    else if (c == "arm")
+    else if (float h_ = 0; c == "hour" && sscanf(line, "%*s %f", &h_) == 1)
+      gEnv.hour = h_;
+    else if (c == "weather") {
+      float r = 0, w_ = 0, f = 0;
+      sscanf(line, "%*s %f %f %f", &r, &w_, &f);
+      gEnv.rain = r, gEnv.wet = w_, gEnv.fog = f;
+    } else if (float st = 0; c == "heat" && sscanf(line, "%*s %f", &st) == 1)
+      hero.heat = st;
+    else if (c == "quality" && sscanf(line, "%*s %d", &n) == 1)
+      portSetQuality(n);
+    else if (c == "rate" && sscanf(line, "%*s %d", &n) == 1)
+      portShowRate(n != 0);
+    else if (c == "prof" && sscanf(line, "%*s %d", &n) == 1) {
+      static GLuint hits = 0;
+      const uint32_t zero[12] = {};
+      if (getenv("COUNT")) {
+        if (!hits) glGenBuffers(1, &hits);
+        glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, hits);
+        glBufferData(GL_ATOMIC_COUNTER_BUFFER, sizeof zero, zero, GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_ATOMIC_COUNTER_BUFFER, 0, hits);
+      }
+      glFinish();  // what came before is not counted
+      portProf.finish = getenv("PROF_GPU") != nullptr;
+      portProf.clear();
+      memset(gByKind, 0, sizeof gByKind);
+      auto kinds = [&] {  // vertex arrays are made when first drawn, so this is asked again after the pictures
+        gVaoKind.clear();
+        for (auto &t : W.tile) {
+          for (GLuint v : {t->mesh.vao, t->mesh.vaoI}) gVaoKind[v] = 0;
+          for (GLuint v : {t->far.vao, t->far.vaoI}) gVaoKind[v] = 1;
+          for (GLuint v : {t->glass.vao, t->glass.vaoI}) gVaoKind[v] = 4;
+        }
+        gVaoKind[R.dyn.vao] = 2;
+        for (int i = 0; i < PR_COUNT; i++)
+          for (GLuint v : {W.propMesh[i].vao, W.propMesh[i].vaoI, W.propGlass[i].vao, W.propGlass[i].vaoI}) gVaoKind[v] = 3;
+        gVaoKind[R.emptyVao] = 5;
+        gVaoKind[R.partVao] = 6;
+        gVaoKind.erase(0);
+      };
+      for (int i = 0; i < 2; i++) picture();  // warm: every vertex array exists after this
+      kinds();
+      memset(gByKind, 0, sizeof gByKind);
+      if (hits) {
+        glFinish();
+        glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, hits);
+        glBufferSubData(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof zero, zero);
+      }
+      portProf.clear();
+      const double t1 = seconds();
+      for (int i = 0; i < n; i++) {
+        const double t2 = seconds();
+        picture();
+        if (getenv("PROF_EACH")) glFinish(), fprintf(stderr, "  picture %d: %.2f s\n", i, seconds() - t2);
+      }
+      glFinish();
+      portProf.finish = false;
+      const double total = seconds() - t1;
+      fprintf(stderr, "prof: %d pictures, %.1f ms each, 3D %d x %d, scale %.2f lite %d\n", n, total / n * 1000, R.W, R.H, R.scale, (int)R.lite);
+      for (int i = 0; i < PS_N; i++)
+        if (portProf.wall[i] > 0)
+          fprintf(stderr, "  %-18s wall %8.1f ms  cpu %6.1f ms  draws %5ld  triangles %8ld\n", PORT_STAGE_NAME[i], portProf.wall[i] / n * 1000,
+                  portProf.cpu[i] / n * 1000, portProf.calls[i] / n, portProf.tris[i] / n);
+      static const char *kindName[8] = {"tiles near", "tiles far", "moving mesh", "props", "glass", "screen", "particles", "other instances"};
+      for (int i = 0; i < PS_N; i++) {
+        if (i == PS_UI || !portProf.calls[i]) continue;
+        fprintf(stderr, "  %-10s", PORT_STAGE_NAME[i]);
+        for (int k = 0; k < 8; k++)
+          if (gByKind[i][k][0] && k != 5) fprintf(stderr, "  %s %ld/%ldk", kindName[k], gByKind[i][k][0] / n, gByKind[i][k][1] / n / 1000);
+        fprintf(stderr, "\n");
+      }
+      if (getenv("COUNT")) {
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, hits);
+        if (const uint32_t *v = (const uint32_t *)glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, sizeof zero, GL_MAP_READ_BIT)) {
+          static const char *name[12] = {"base", "ground", "wall", "rich", "cut", "pane", "mirror base", "mirror ground", "mirror wall", "mirror rich", "mirror cut", "-"};
+          double sum = 0;
+          for (int i = 0; i < 12; i++)
+            if (v[i]) sum += v[i] / (double)n, fprintf(stderr, "  shaded %-14s %9.0f pixels  %.2f of the picture\n", name[i], v[i] / (double)n, v[i] / (double)n / (R.W * R.H));
+          fprintf(stderr, "  shaded in all       %9.0f pixels  %.2f of the picture\n", sum, sum / (R.W * R.H));
+          glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
+        }
+      }
+    } else if (c == "arm")
       for (int k = 0; k < WP_N; k++) hero.has[k] = true, hero.ammo[k] = 50;
     else if (float z = 0; c == "at" && sscanf(line, "%*s %f %f %f", &x, &y, &z) == 3)
       player.toFoot({x, y, z}, hero.yaw);

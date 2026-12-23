@@ -9,6 +9,7 @@
 #define PORT_SHADOW_SIZE 1024  // texels a side of each of the four sun shadow maps (the Mac build has 2048)
 #include "gles.h"
 #include "apple2d.h"
+#include "prof.h"
 
 // Something the game cannot go on from: tell the player what it was, then stop.
 [[noreturn]] void portFail(const std::string &why);
