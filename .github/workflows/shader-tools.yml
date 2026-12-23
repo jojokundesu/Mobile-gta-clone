@@ -31,10 +31,11 @@ jobs:
           curl -sfLO "https://archive.mesa3d.org/$ver"
           tar xf "$ver"
           cd mesa-*/
-          grep -n 'getenv\|FD_GPU_ID' src/freedreno/drm-shim/freedreno_noop.c | head -20
+          say() { echo "::error::$(tail -c 3000 "$1" | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')"; }
+          find src -path '*drm-shim*' -name '*.c' | head
           meson setup build --prefix=/opt/mesa --libdir=lib -Dbuildtype=release -Dgallium-drivers=freedreno -Dvulkan-drivers= -Dplatforms= -Degl=enabled \
-            -Dgbm=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dllvm=disabled -Dtools=drm-shim > setup.log 2>&1 || { tail -40 setup.log; exit 1; }
-          ninja -C build > build.log 2>&1 || { grep -B5 -A20 'error' build.log | head -80; exit 1; }
+            -Dgbm=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dllvm=disabled -Dtools=drm-shim > setup.log 2>&1 || { say setup.log; exit 1; }
+          ninja -C build > build.log 2>&1 || { grep -m3 -B3 -A12 'error' build.log > err.log; say err.log; exit 1; }
           ninja -C build install > /dev/null
           find build -name '*drm_shim*.so' -exec cp {} /opt/mesa/lib/ \;
           ls -la /opt/mesa/lib /opt/mesa/lib/dri 2>/dev/null
@@ -62,7 +63,9 @@ jobs:
           }
           EOF
           g++ -I/opt/mesa/include s.cpp -L/opt/mesa/lib -lEGL -lGLESv2 -o s
-          LD_LIBRARY_PATH=/opt/mesa/lib LD_PRELOAD=$(ls /opt/mesa/lib/libfreedreno_noop_drm_shim.so) FD_GPU_ID=610 EGL_LOG_LEVEL=debug ./s 2>&1 | tail -30
+          ls /opt/mesa/lib/*shim* > shim.txt
+          LD_LIBRARY_PATH=/opt/mesa/lib LD_PRELOAD=$(head -n1 shim.txt) FD_GPU_ID=610 EGL_LOG_LEVEL=debug ./s > run.log 2>&1 || true
+          echo "::notice::$(cat shim.txt run.log | tail -c 3000 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"
 
       - name: Hand over
         env:

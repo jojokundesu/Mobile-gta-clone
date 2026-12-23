@@ -3,7 +3,7 @@ name: Android
 
 on:
   push:
-    paths: [gridlock.cpp, "port/**", "android/**", ".github/**"]
+    paths: [gridlock.cpp, "port/**", "android/**", .github/workflows/android.yml, .github/emulator-test.sh, .github/report.sh]
   workflow_dispatch:
 
 permissions:
