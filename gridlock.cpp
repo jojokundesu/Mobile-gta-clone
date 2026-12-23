@@ -2204,6 +2204,9 @@ struct Renderer {
          smFb[CASC] = {}, keepTex = 0, keepFb[2] = {}, roofTex = 0, roofFb = 0;
   int W = 0, H = 0;
   GLuint msFb = 0, msCol = 0, msDep = 0;
+#ifdef GAME_PORT
+  int msaa = 0;  // the samples the two were made with
+#endif
   static const int BL = 5;
   Target hdr, refl, zT, ssrT, aoT, aoB, airT, eyeT, bloom[BL];
   vec3 lastEye{1e9f, 0, 0};
@@ -2679,7 +2682,12 @@ struct Renderer {
     t = Target();
   }
   void resize(int w, int h) {
+#ifdef GAME_PORT
+    if (w == W && h == H && msaa == portCaps.samples) return;
+    msaa = portCaps.samples;
+#else
     if (w == W && h == H) return;
+#endif
     W = w;
     H = h;
     if (msFb) {

@@ -286,7 +286,7 @@ static void *run(void *) {
   if (access(marker().c_str(), F_OK) == 0)
     if (FILE *f = fopen(small.c_str(), "w")) fclose(f);
   portCaps.lowMemory = gb < 5.5 || access(small.c_str(), F_OK) == 0;
-  LOG("memory %.1f GB%s, %d samples, timer %d", gb, portCaps.lowMemory ? " (small textures)" : "", portCaps.samples, (int)portCaps.timer);
+  LOG("memory %.1f GB%s, up to %d samples, timer %d", gb, portCaps.lowMemory ? " (small textures)" : "", portCaps.most, (int)portCaps.timer);
 
   EGLint w = 1, h = 1;
   if (surface != EGL_NO_SURFACE) {
@@ -370,20 +370,32 @@ static int input(int, int, void *data) {
   return 1;
 }
 
-static void onResume(ANativeActivity *) { post(Msg::RESUME); }
-static void onPause(ANativeActivity *) { postAndWait(Msg::PAUSE, 2000); }
+// (the lines in the log tell, when something goes wrong, what the system did)
+static void onResume(ANativeActivity *) {
+  LOG("resume");
+  post(Msg::RESUME);
+}
+static void onPause(ANativeActivity *) {
+  LOG("pause");
+  postAndWait(Msg::PAUSE, 2000);
+}
 static void onFocus(ANativeActivity *, int focused) {
   if (!focused) post(Msg::BLUR);
 }
 static void onWindow(ANativeActivity *, ANativeWindow *w) {
+  LOG("window made");
   ANativeWindow_acquire(w);
   post(Msg::WINDOW, 0, 0, 0, w);
 }
-static void onNoWindow(ANativeActivity *, ANativeWindow *) { postAndWait(Msg::NO_WINDOW, 2000); }
+static void onNoWindow(ANativeActivity *, ANativeWindow *) {
+  LOG("window gone");
+  postAndWait(Msg::NO_WINDOW, 2000);
+}
 static void onResized(ANativeActivity *, ANativeWindow *) { post(Msg::RESIZED); }
 static void onInput(ANativeActivity *, AInputQueue *q) { AInputQueue_attachLooper(q, ALooper_forThread(), 1, input, q); }
 static void onNoInput(ANativeActivity *, AInputQueue *q) { AInputQueue_detachLooper(q); }
 static void onDestroy(ANativeActivity *) {
+  LOG("destroy");
   postAndWait(Msg::QUIT, 3000);
   _exit(0);  // the game's state is made to be built once a process; the next start gets a new one
 }
@@ -437,6 +449,7 @@ void portAudioStop() { host::closeAudio(); }
 }
 
 extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *, size_t) {
+  LOG("create");
   host::activity = a;
   ANativeActivityCallbacks *c = a->callbacks;
   c->onResume = host::onResume;

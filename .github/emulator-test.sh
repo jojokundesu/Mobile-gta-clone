@@ -36,6 +36,9 @@ finish() {
     timeout 60 adb exec-out screencap -p > out/failed.png
   fi
   timeout 60 adb logcat -d > /tmp/logcat.txt
+  gzip -9 < /tmp/logcat.txt > out/logcat-all.gz
+  timeout 60 adb shell dumpsys activity exit-info $PKG > out/exit-info.txt
+  timeout 60 adb shell dmesg | tail -n 300 > out/dmesg.txt
   grep -E "gridlock|AndroidRuntime|DEBUG *:|Fatal signal|ANR in|lowmemorykiller|am_crash|am_anr" /tmp/logcat.txt | tail -n 1500 >> out/logcat.txt
   log 2> /dev/null | tail -n 40
   timeout 30 adb emu kill > /dev/null 2>&1
@@ -78,6 +81,7 @@ for gpu in swangle_indirect host lavapipe swiftshader_indirect; do
   kill -9 $pid 2> /dev/null
 done
 [ "$es" != 0 ] || fail "no emulated graphics chip with OpenGL ES 3.1"
+adb root > /dev/null && sleep 5 && adb wait-for-device  # for the kernel's log, if something dies
 adb shell settings put secure immersive_mode_confirmations confirmed
 adb shell settings put global hide_error_dialogs 1  # "System UI isn't responding" on a busy emulator
 for s in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $s 0; done

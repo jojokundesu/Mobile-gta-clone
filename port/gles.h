@@ -28,7 +28,8 @@
 struct PortCaps {
   bool anisotropy = false, timer = false;
   PFNGLGETQUERYOBJECTUI64VEXTPROC query64 = nullptr;
-  int samples = 4;
+  int samples = 4;  // of the scene's picture: what port/app.h asks for, out of
+  int most = 4;     // what the chip has
   bool floatTargets = false;  // the pictures on the way to the screen need them
   bool lowMemory = false;     // set by whoever starts the program, before the world is built
 } portCaps;
@@ -42,7 +43,7 @@ static void portProbe() {
   for (const GLenum f : {(GLenum)GL_RGBA16F, (GLenum)GL_DEPTH_COMPONENT32F}) {
     GLint n = 0;
     glGetInternalformativ(GL_TEXTURE_2D_MULTISAMPLE, f, GL_SAMPLES, 1, &n);  // the first is the largest
-    portCaps.samples = n < 1 ? 1 : n < portCaps.samples ? n : portCaps.samples;
+    portCaps.most = n < 1 ? 1 : n < portCaps.most ? n : portCaps.most;
   }
   const GLubyte *version = glGetString(GL_VERSION);
   int major = 0, minor = 0;

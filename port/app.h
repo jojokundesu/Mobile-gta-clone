@@ -39,6 +39,8 @@ struct App {
     static const float WIDE[] = {1440, 960, 1200, 1680};  // pixels across for the 3D picture; the display on top is always sharp
     scale = std::min(1.f, WIDE[quality] / (float)std::max(1, std::max(pw, ph)));
     R.lite = quality == 1;
+    // every sample is written to memory and read back, which a phone's chip pays dearly for: two do on a small screen
+    portCaps.samples = std::min(portCaps.most, quality == 3 ? 4 : 2);
     R.scale = quality == 0 ? .82f : 1.f;
     R.gpuMs = 0;
     half = quality == 1;
