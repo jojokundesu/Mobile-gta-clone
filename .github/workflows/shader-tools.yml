@@ -26,10 +26,14 @@ jobs:
 
       - name: Mesa
         run: |
+          trap 'r=$?; echo "::error::line $LINENO ($r): $BASH_COMMAND"' ERR
+          exec 3>&1
           ver=$(curl -sfL https://archive.mesa3d.org/ | grep -o 'mesa-2[0-9]\.[0-9]*\.[0-9]*\.tar\.xz' | sort -uV | tail -n 1)
           echo "::notice::$ver"
           curl -sfLO "https://archive.mesa3d.org/$ver"
-          tar xf "$ver"
+          ls -l "$ver"
+          tar xf "$ver" 2> tar.log || { echo "::error::tar: $(head -c 1500 tar.log | tr '\n' ' ')"; ls -l; df -h . | tail -1; exit 1; }
+          echo "::notice::unpacked $(ls -d mesa-*/ | head -1)"
           cd mesa-*/
           say() { echo "::error::$(tail -c 3000 "$1" | sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g')"; }
           find src -path '*drm-shim*' -name '*.c' | head
