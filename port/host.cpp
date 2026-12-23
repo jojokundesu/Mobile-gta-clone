@@ -3,13 +3,15 @@
 //   g++ -std=c++17 -O1 -I. port/host.cpp -lEGL -lGLESv2 -lpthread -o gridlock-host
 //   ./gridlock-host SAVE_DIR WIDTH HEIGHT < script
 // Script, one command a line (positions in pixels): frames N | sim N (the same without drawing) | shot FILE.ppm | down ID X Y | move ID X Y
-// | up ID | tap X Y | back | log
+// | up ID | tap X Y | back | log | at X Y Z (put the player there, on foot: world metres) | seat N (into the nearest car 0, motorbike 1, bicycle 2) | arm (every weapon)
 #define GAME_PORT 1
 #include "../gridlock.cpp"
 #include "app.h"
 
 #include <EGL/eglext.h>
 #include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
 
 static double gClock = 0;  // a picture every 1/60 s, however long it takes to draw
 static double portNow() { return gClock; }
@@ -129,7 +131,15 @@ static void shot(const char *name, int w, int h) {
   fclose(f);
 }
 
+static void crashed(int sig) {  // say where (with -rdynamic, the functions have names)
+  void *at[64];
+  backtrace_symbols_fd(at, backtrace(at, 64), 2);
+  _exit(128 + sig);
+}
+
 int main(int argc, char **argv) {
+  signal(SIGSEGV, crashed);
+  signal(SIGABRT, crashed);
   if (argc < 4) return fprintf(stderr, "use: %s SAVE_DIR WIDTH HEIGHT < script\n", argv[0]), 2;
   const int w = atoi(argv[2]), h = atoi(argv[3]);
   context(w, h);
@@ -183,10 +193,21 @@ int main(int argc, char **argv) {
       picture();
     } else if (c == "back")
       touch.tap(pad::ESC);
+    else if (c == "arm")
+      for (int k = 0; k < WP_N; k++) hero.has[k] = true, hero.ammo[k] = 50;
+    else if (float z = 0; c == "at" && sscanf(line, "%*s %f %f %f", &x, &y, &z) == 3)
+      player.toFoot({x, y, z}, hero.yaw);
+    else if (c == "seat" && sscanf(line, "%*s %d", &n) == 1) {
+      const int v = cars.nearest(hero.p, 1e4f, [&](const Vehicle &o) { return o.s().cls == n; });
+      if (v >= 0)
+        player.enter(v);
+      else
+        fprintf(stderr, "none of that kind about\n");
+    }
     else if (c == "log") {
       fprintf(stderr, "mode %d page %d hero mode %d pos %.1f %.1f %.1f veh %d  buttons:", (int)game.mode, (int)front.page, hero.mode, hero.p.x, hero.p.y, hero.p.z, hero.veh);
       for (const auto &b : touch.buttons)
-        if (!(b.flags & Touch::HIDDEN)) fprintf(stderr, " %s@%.0f,%.0f", b.label ? b.label : "*", b.x / k, b.y / k);
+        fprintf(stderr, " %s%s@%.0f,%.0f", b.flags & Touch::HIDDEN ? "~" : "", b.label ? b.label : "*", b.x / k, b.y / k);
       fprintf(stderr, "  scale %.2f lite %d half %d\n", R.scale, (int)R.lite, (int)app.half);
       if (FILE *f = fopen("/proc/self/status", "r")) {  // how much memory, at most and now
         for (char l[128]; fgets(l, sizeof l, f);)
@@ -198,6 +219,8 @@ int main(int argc, char **argv) {
     if (c == "frames") fprintf(stderr, "%d frames, %.2f s each\n", n, n ? (seconds() - t) / n : 0.);
   }
   if (const GLenum e = glGetError()) fprintf(stderr, "GL error %x\n", e);
+  fprintf(stderr, "end of script\n");
   app.stop();
+  fprintf(stderr, "stopped\n");
   return 0;
 }

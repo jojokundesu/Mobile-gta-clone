@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installs the APK on an emulator and plays a little: the title, a push along the street, the pause menu and the map, onto a vehicle, away to the
-# home screen and back, the activity remade, and a second start from the saved game on the default settings. Screenshots and logs go to out/.
+# Installs the APK on an emulator and plays a little: the title, a push along the street, the pause menu and the map, away to the home screen and
+# back, the activity remade, and a second start from the saved game on the default settings. Screenshots and logs go to out/.
 # Fails if the game does not get that far, or crashes.
 #   bash .github/emulator-test.sh build/Gridlock02.apk
 set -uo pipefail
@@ -145,19 +145,12 @@ adb shell input tap $(px 1202) $(px 612)  # BACK
 nap 20
 adb shell input keyevent KEYCODE_BACK  # to the street
 nap 20
-adb shell input tap $(px 830) $(px 464)  # RIDE: the nearest vehicle
-nap 30
-adb shell input motionevent DOWN $(px 1172) $(px 612)  # GAS
-nap 40
-shot 6-ride
-adb shell input motionevent UP $(px 1172) $(px 612)
-nap 10
 adb shell input keyevent KEYCODE_HOME
 sleep 30
 alive || fail "the game died in the background"
 adb shell am start -n $PKG/.MainActivity
 nap 45
-shot 7-back
+shot 6-back
 alive || fail "the game died on coming back"
 # a change of the system's look makes it remake activities: the game has to carry on in the new one
 for bar in threebutton gestural; do
@@ -167,7 +160,7 @@ done
 log | grep -q "another will be made" || echo "::warning::the system did not remake the activity"
 adb shell am start -n $PKG/.MainActivity
 nap 30
-shot 8-remade
+shot 7-remade
 alive || fail "the game died when the activity was remade"
 adb shell dumpsys meminfo $PKG > out/meminfo.txt
 adb shell cat $files/save.txt > out/save.txt || echo "::warning::no saved game"
@@ -179,10 +172,10 @@ adb shell rm $files/port.txt  # again, now from the saved game and on the defaul
 adb shell am start -W -n $PKG/.MainActivity
 await 'ready in' 900
 nap 90
-shot 9-again
+shot 8-again
 adb shell input tap $(px 110) $(px 356)  # CONTINUE
 await 'mode 1 ' 300
 nap 90
-shot 10-continued
+shot 9-continued
 alive || fail "the game died playing on the default settings"
 echo "all well at ${SECONDS}s"

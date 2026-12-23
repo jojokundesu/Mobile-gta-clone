@@ -67248,6 +67248,9 @@ void Missions::script(float dt) {
         }
         task("Show Mina a kickflip: SPACE to jump, then J");
         if (hero.mode != PM_BOARD) task("Press G to get on the board");
+#ifdef GAME_PORT
+        if (hero.riding()) task("Press F, then G, to get on the board");  // a vehicle's buttons have no BOARD among them
+#endif
         static const char *flips[] = {"flip", "Flip", "hove", "mpossible"};
         bool f = false;
         for (auto &n : sk8.cb.names)
@@ -71265,6 +71268,9 @@ struct Hud {
   void live(const Skater &k, const Snap &s, const View &v, float dt) {
     t += dt;
     playT += dt;
+#ifdef GAME_PORT
+    prompt = replayOffer = {0, 0, 0, 0};  // set again below, by whichever of the two is shown this time
+#endif
     vec3 f = norm(v.at - v.eye);
     VP = mPersp(v.fov, ink.W / ink.H, R.nearZ, R.farZ) * mLook(v.eye, v.at, qrot(qaxis(f, v.roll), v.up));
     const float H = ink.H, X = ink.W * .5f;
@@ -71366,7 +71372,6 @@ struct Hud {
     float yb = H - 14;
 #ifdef GAME_PORT
     bool strips = false;  // the buttons say what there is to press
-    prompt = replayOffer = {0, 0, 0, 0};
 #else
     bool strips = (playT < 240 || modeT < 20 || stillT > 6) && !over;
 #endif
