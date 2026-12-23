@@ -34,8 +34,10 @@
 //    replays - pickups - jobs - screens and saved progress - game loop and window
 // ============================================================================
 
+// GAME_PORT: built from the files in port/, which stand in for what only macOS has (Android, and the test build on Linux).
+#ifndef GAME_PORT
 #ifndef __APPLE__
-#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks)."
+#error "This file alone targets macOS (Cocoa + OpenGL + Core Audio). Android builds go through port/."
 #endif
 
 #define GL_SILENCE_DEPRECATION
@@ -47,10 +49,13 @@
 #include <OpenGL/gl3.h>
 #include <OpenGL/gl3ext.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#else
+#include "port/port.h"
+#endif
+#include <fcntl.h>
 #include <pwd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -792,8 +797,11 @@ void main(){ vec3 p=aP,n=aN.xyz,sq=vec3(0.); float amt=0.; int m=int(aM.x*255.+.
 #if defined(COLOUR)||defined(CUTDEPTH)
   vP=w.xyz; vUV=aUV; vId=m|int(aM.w*255.+.5)<<8|int(aM.z*255.+.5)<<16; if(m==17&&aTint.w>0.&&fract(sin(dot(floor(aTint.rgb*63.),vec3(1.,7.,31.)))*43.7)>.42) vId|=1<<24; if(aDef>.5) vId|=1<<25;      // bit 24: this colour of car paint carries flakes; 25: the body is bent
 #endif
-#ifdef MIRROR
+#if defined(MIRROR)&&!defined(GL_ES)
   gl_ClipDistance[0]=w.y-uPlane-.012;
+#endif
+#if defined(GL_ES)&&!defined(COLOUR)
+  gl_Position.z=max(gl_Position.z,-gl_Position.w);   // depth clamping: what stands between the sun and the shadow volume still casts its shadow
 #endif
 }
 )GLSL";
@@ -830,7 +838,7 @@ float ns(vec2 p){return texture(uNoise,p).r;}
 
 float shadowTap(vec3 t,float c,mat2 R){
   const vec2 K[8]=vec2[8](vec2(-.32,-.94),vec2(.52,-.68),vec2(.96,-.1),vec2(.46,.52),vec2(-.15,.95),vec2(-.72,.45),vec2(-.85,-.32),vec2(.08,-.12));
-  float r=0.; const float px=1./2048.; for(int i=0;i<8;i++) r+=texture(uShadow,vec4(t.xy+R*K[i]*px,c,t.z)); return r/8.;
+  float r=0.; const float px=1./SHADOW_SIZE; for(int i=0;i<8;i++) r+=texture(uShadow,vec4(t.xy+R*K[i]*px,c,t.z)); return r/8.;
 }
 float shadowAt(vec3 p,vec3 n){                     // four cascades, each fading into the next near its edge
   float an=h21(gl_FragCoord.xy)*6.283,r=1.,k=1.; mat2 R=mat2(cos(an),sin(an),-sin(an),cos(an));
@@ -996,6 +1004,9 @@ vec3 screenCol(int ch,vec2 u,float a,float seed){
 #endif
 
 void main(){
+#if defined(MIRROR)&&defined(GL_ES)
+  if(vP.y<uPlane+.012) discard;                     // ES has no user clip planes
+#endif
   vec3 Ng=normalize(cross(dFdx(vP),dFdy(vP))); vec3 V=uCam-vP; float dist=length(V); V/=dist; if(dot(Ng,V)<0.) Ng=-Ng;
   vec3 N=normalize(vN.xyz); if(dot(N,Ng)<0.) N=-N;
   int id=vId&255; float par=float((vId>>8)&255)/255.; vec3 alb=vC.rgb; float rough=vC.a, metal=0., em=float((vId>>16)&255)/255.*8.*uGain, alpha=1., spec=.04, clear=0., wrap=0.; vec3 emi=alb*em; vec2 uv=vUV; vec3 wet=vec3(0.),film=vec3(0.);
@@ -1390,7 +1401,11 @@ struct Prog {
 enum Unit { TU_NOISE, TU_ATLAS, TU_REFL, TU_SHADOW, TU_WEAR, TU_LDAT, TU_LIDX, TU_WAVE, TU_WORDS, TU_DEF, TU_A, TU_B, TU_C, TU_D, TU_E, TU_LEAF, TU_METER };
 static GLuint compileStage(GLenum t, const char *name, const char *src, bool common, const std::string &defs) {
   GLuint s = glCreateShader(t);
-  const char *p[4] = {"#version 410 core\n", defs.c_str(), common ? GLSL_COMMON : "", src};
+#ifdef GAME_PORT
+  const char *p[4] = {PORT_SHADER_HEADER, defs.c_str(), common ? GLSL_COMMON : "", src};
+#else
+  const char *p[4] = {"#version 410 core\n#define SHADOW_SIZE 2048.\n", defs.c_str(), common ? GLSL_COMMON : "", src};
+#endif
   glShaderSource(s, 4, p, nullptr);
   glCompileShader(s);
   GLint ok;
@@ -1398,6 +1413,9 @@ static GLuint compileStage(GLenum t, const char *name, const char *src, bool com
   if (!ok) {
     char log[4096];
     glGetShaderInfoLog(s, sizeof log, nullptr, log);
+#ifdef GAME_PORT
+    portFail(std::string("Shader ") + name + " does not compile on this device:\n" + log);
+#endif
     fprintf(stderr, "shader %s failed:\n%s\n", name, log);
     exit(1);
   }
@@ -1415,6 +1433,9 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
   if (!ok) {
     char log[4096];
     glGetProgramInfoLog(p.id, sizeof log, nullptr, log);
+#ifdef GAME_PORT
+    portFail(std::string("Shader ") + name + " does not link on this device:\n" + log);
+#endif
     fprintf(stderr, "link %s failed:\n%s\n", name, log);
     exit(1);
   }
@@ -2162,7 +2183,11 @@ struct FrameU {
 };  // the shaders' Frame block, std140
 
 struct Renderer {
+#ifdef GAME_PORT
+  static const int SM = PORT_SHADOW_SIZE, CASC = 4, GRID = 96, LMAX = 480, DMAX = 80;  // smaller shadow maps for phones
+#else
   static const int SM = 2048, CASC = 4, GRID = 96, LMAX = 480, DMAX = 80;
+#endif
   static constexpr float CELL = 7;  // shadow map size and cascades, light grid cells and their size in metres, lights and bent vehicles per frame
   Prog scene[FM_N], low[FM_N], depth, depthCut, sky, part, rainP, linz, ssr, ssrMix, air, copy, meter, ao, blur, down, up, post, ui;
   GpuMesh dyn;
@@ -2659,18 +2684,33 @@ struct Renderer {
     H = h;
     if (msFb) {
       glDeleteFramebuffers(1, &msFb);
+#ifdef GAME_PORT
+      glDeleteTextures(1, &msCol);
+#else
       glDeleteRenderbuffers(1, &msCol);
+#endif
       glDeleteTextures(1, &msDep);
     }
     glGenFramebuffers(1, &msFb);
     glBindFramebuffer(GL_FRAMEBUFFER, msFb);
+#ifdef GAME_PORT
+    glGenTextures(1, &msCol);  // ES drivers may refuse a renderbuffer beside a multisampled texture, so the colour is a texture too
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msCol);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, portCaps.samples, GL_RGBA16F, w, h, GL_TRUE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, msCol, 0);
+#else
     glGenRenderbuffers(1, &msCol);
     glBindRenderbuffer(GL_RENDERBUFFER, msCol);
     glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA16F, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msCol);
+#endif
     glGenTextures(1, &msDep);
     glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, msDep);
+#ifdef GAME_PORT
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, portCaps.samples, GL_DEPTH_COMPONENT32F, w, h, GL_TRUE);
+#else
     glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH_COMPONENT32F, w, h, GL_TRUE);
+#endif
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, msDep,
                            0);  // a texture, so the post passes can read depth without a resolve
     for (Target *t : {&hdr, &refl, &zT, &ssrT, &aoT, &aoB, &airT}) freeTarget(*t);
@@ -3628,20 +3668,31 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
     return r;
   }
   void finish() {
+#ifdef GAME_PORT
+    const int half = portCaps.lowMemory ? 1 : 0;  // a phone short of memory gets the pages at half the size: 80 MB instead of 310
+#else
+    const int half = 0;
+#endif
+    const int M = N >> half;
     glGenTextures(1, &R.atlas);
     glBindTexture(GL_TEXTURE_2D_ARRAY, R.atlas);
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 5);
-    for (int l = 0; l < 6; l++)
-      glTexImage3D(GL_TEXTURE_2D_ARRAY, l, GL_SRGB8_ALPHA8, N >> l, N >> l, (GLsizei)page.size(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 5 - half);
+    for (int l = 0; l < 6 - half; l++)
+      glTexImage3D(GL_TEXTURE_2D_ARRAY, l, GL_SRGB8_ALPHA8, M >> l, M >> l, (GLsizei)page.size(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
                    nullptr);  // all sizes at once, and every page waited for: else the driver keeps two more copies of the lot, 400 MB
     for (size_t k = 0; k < page.size(); k++) {
       uint8_t *px = page[k];
-      for (size_t i = 0; i < BYTES; i += 4) {
+      if (half)  // four into one while the colour is still multiplied by the alpha; in place, the reading stays ahead
+        for (size_t y = 0; y < (size_t)M; y++)
+          for (size_t x = 0; x < (size_t)M; x++)
+            for (size_t c = 0, at = (y * N + x) * 8; c < 4; c++)
+              px[(y * M + x) * 4 + c] = (uint8_t)((px[at + c] + px[at + 4 + c] + px[at + N * 4 + c] + px[at + N * 4 + 4 + c] + 2) / 4);
+      for (size_t i = 0; i < (size_t)M * M * 4; i += 4) {
         int a = px[i + 3];
         if (a && a < 255)
           for (int c = 0; c < 3; c++) px[i + c] = (uint8_t)std::min(255, px[i + c] * 255 / a);
       }
-      glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, M, M, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
       glFinish();
       CGContextRelease(ctx[k]);
       munmap(px, BYTES);
@@ -41932,8 +41983,8 @@ struct Band : Studio {
       K = 38;
       const float beat = S * 4;
       for (int i = 0; i < 4; i++) hit(D_SWISH, i * beat, .25f, i & 1 ? .3f : -.3f, 1, beat);
-      for (int i = 0; i < 4; i++)
-        rhodes(i * .02f, beat * 3.6f, K + (float)(b & 1 ? (int[]){17, 20, 23, 26} : (int[]){15, 19, 22, 26})[i], .28f, -.3f + i * .2f);
+      static const int chord[2][4] = {{15, 19, 22, 26}, {17, 20, 23, 26}};
+      for (int i = 0; i < 4; i++) rhodes(i * .02f, beat * 3.6f, K + (float)chord[b & 1][i], .28f, -.3f + i * .2f);
       bass(B_UPRIGHT, 0, beat * 3, b & 1 ? 33 : 38, .7f);
     }
     const float d = n * bl;
@@ -42324,7 +42375,11 @@ struct Mixer {
   Radio radio;
   std::atomic<bool> music{true};
   std::atomic<int> station{0};
+#ifdef GAME_PORT
+  bool unit = false;  // whether the platform's stream is running
+#else
   AudioUnit unit = nullptr;
+#endif
   std::vector<Wave> bank[SX_N];
   std::atomic<bool> up[SX_N] = {}, songUp{false}, talkUp{false};
   Wave song, babble[4];
@@ -43356,6 +43411,21 @@ struct Audio : Mixer {
     while (!unit && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Mixer::render(L, Rr, n);
   }  // offline: waits for the sounds to be made
+#ifdef GAME_PORT
+  static void fill(void *self, float *L, float *Rr, int n) { ((Audio *)self)->Mixer::render(L, Rr, n); }
+  void start() {
+    prepare();
+    radio.start((double)(time(nullptr) % 90000));
+    unit = portAudioStart(fill, this);
+  }
+  void stop() {
+    if (unit) portAudioStop();
+    unit = false;
+    job = SX_N + 3;
+    join();
+    radio.stop();
+  }
+#else
   static OSStatus cb(void *self, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *io) {
     if (io->mNumberBuffers < 2) {
       for (UInt32 i = 0; i < io->mNumberBuffers; i++) memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
@@ -43398,6 +43468,7 @@ struct Audio : Mixer {
     join();
     radio.stop();
   }
+#endif
   ~Audio() { stop(); }
 };
 static Audio snd;
@@ -69791,12 +69862,16 @@ struct Ink {
 
   // ---- small parts used everywhere ----
   char label[27] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+#ifdef GAME_PORT
+  std::string mark(const std::string &k) const { return portKeyName(k); }  // the name on the touch button that does it
+#else
   std::string mark(std::string k) const {
     if (k.size() == 1 || k == "WASD")
       for (char &c : k)
         if (c >= 'A' && c <= 'Z') c = label[c - 'A'];
     return k;
   }  // label: what the letter keys of this keyboard have printed on them (90_main asks the system)
+#endif
   float keyW(const std::string &k, float s) const { return std::max(s * 1.72f, width(FN_CAPS, s, mark(k)) + s * .95f); }
   float key(float x, float y, const std::string &k, float s = 13, unsigned face = PAPER) {
     float w = keyW(k, s), h = s * 1.62f;
@@ -69861,6 +69936,9 @@ struct KeySheet {
   std::vector<KeyRow> brief;
   std::vector<KeyGroup> all;
 };  // brief: the strip at the foot of the screen, most important first
+#ifdef GAME_PORT
+#include "port/sheets.h"  // the same lists, with the names on the touch buttons
+#else
 static const KeySheet &keySheet(int g) {
   static const KeyGroup GAME = {"GAME",
                                 {{"M", "City map"},
@@ -69978,6 +70056,7 @@ static const KeySheet &keySheet(int g) {
        {{"TAPE", {{"Z C", "New camera angles"}, {"SPACE P", "Back to the game"}, {"B", "Music on / off"}, {"TAB", "This list"}}}}}};
   return S[g];
 }
+#endif
 
 struct Hud {
   typedef Ink::Fx Fx;
@@ -69996,7 +70075,28 @@ struct Hud {
     f.drop = drop;
     return f;
   }
+#ifdef GAME_PORT
+  // The touch controls need the corners at the foot: parts of the display are moved (and the room they take with them).
+  float takeX = 0, takeY = 0;
+  Box prompt{0, 0, 0, 0}, replayOffer{0, 0, 0, 0};  // the offers of a ride and of a replay, which can be tapped
+  struct Shift {
+    Hud &h;
+    Ink::Tf old;
+    float x, y;
+    Shift(Hud &q, float dx, float dy) : h(q), old(ink.tf), x(dx), y(dy) {
+      ink.tf.x += ink.tf.c * dx - ink.tf.s * dy;
+      ink.tf.y += ink.tf.s * dx + ink.tf.c * dy;
+      h.takeX += dx, h.takeY += dy;
+    }
+    ~Shift() {
+      ink.tf = old;
+      h.takeX -= x, h.takeY -= y;
+    }
+  };
+  void take(float x, float y, float w, float h) { busy.push_back({x + takeX, y + takeY, w, h}); }
+#else
   void take(float x, float y, float w, float h) { busy.push_back({x, y, w, h}); }
+#endif
   bool project(vec3 p, float &x, float &y) const {
     const float *m = VP.m;
     float w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
@@ -70474,7 +70574,13 @@ struct Hud {
     }
     distT += dt;
     streetT += dt;
+#ifdef GAME_PORT
+    float y = 224;  // under the map
+    const float nameSize = 24, down = -1;
+#else
     float y = ink.H - 28 - 168 - 26;
+    const float nameSize = 30, down = 1;
+#endif
     float a = sat(distT * 3) * sat((5.2f - distT) * 1.5f), b = sat(streetT * 4) * sat((4 - streetT) * 1.8f);
     if (b > .01f && !street.empty()) {
       Ink::Dim d(ink, b);
@@ -70489,18 +70595,22 @@ struct Hud {
     if (a > .01f && dist >= 0) {
       const float up = b > .01f ? 1.f : 0.f;
       lift = a < .3f ? up : damp(lift, up, 16, dt);
-      y -= 32 * lift;
+      y -= 32 * down * lift;
       std::string n = DS_NAME[dist];
       Fx f = ol(2.8f, Ink::NIGHT, 2);
       f.track = .02f;
       Ink::Turn r(ink, 30, y, -.03f);
-      ink.text(FN_MARK, 30, 30 - 20 * (1 - sat(distT * 3)), y, C(0xffffff, a), n, -1, f);
-      take(28, y - 24, ink.width(FN_MARK, 30, n, .02f), 42);
+      ink.text(FN_MARK, nameSize, 30 - 20 * (1 - sat(distT * 3)), y, C(0xffffff, a), n, -1, f);
+      take(28, y - 24, ink.width(FN_MARK, nameSize, n, .02f), 42);
     }
     if (nameT < 3.6f && dialA > .1f) {
       float q = sat(nameT * 4) * sat((3.6f - nameT) * 2.4f), z = 29;
       const std::string &n = dialName;
+#ifdef GAME_PORT
+      float w = ink.width(FN_MARK, z, n), x = ink.W - 30, yy = cornerY + 24 + 124 + 34;  // under the dial
+#else
       float w = ink.width(FN_MARK, z, n), x = ink.W - 30, yy = ink.H - 28 - 168 - 30;
+#endif
       Ink::Dim d(ink, q);
       Ink::Turn r(ink, x, yy, -.045f);
       {
@@ -70591,7 +70701,11 @@ struct Hud {
   }
   // The combo from yb upwards; returns the height it took.
   float combo(const Skater &k, float yb, float dt) {
+#ifdef GAME_PORT
+    const float X = ink.W * .5f, room = std::max(360.f, std::min(ink.W - 2 * 420.f, 780.f));
+#else
     const float X = ink.W * .5f, room = std::min(ink.W - 2 * 236, 780.f);
+#endif
     int big = -1, prev = -1;
     float held = 0;
     for (int i = 0; i < (int)k.pops.size(); i++)
@@ -70939,7 +71053,11 @@ struct Hud {
       gDash.lineT = 0;
       return 0;
     }
+#ifdef GAME_PORT
+    const float X = ink.W * .5f, z = 22, room = std::max(360.f, std::min(ink.W - 2 * (missions.talking() ? 240.f : 420.f), 760.f)), ww = l.who.empty() ? 0 : ink.width(FN_CAPS, z * .92f, l.who + ":") + 9;
+#else
     const float X = ink.W * .5f, z = 22, room = std::min(ink.W - 2 * 240, 760.f), ww = l.who.empty() ? 0 : ink.width(FN_CAPS, z * .92f, l.who + ":") + 9;
+#endif
     auto v = ink.even(FN_BODY, z, l.text, room - ww);
     if (v.empty()) return 0;
     float h = v.size() * 27.f + 8, wide = 0;
@@ -70962,7 +71080,11 @@ struct Hud {
   int hint = 0;
   unsigned did = 0;
   std::string coach(const Skater &k, const Snap &s, float dt, bool &done) {
+#ifdef GAME_PORT
+    static const char *H1[] = {"Push the stick up to ride", "Hold [SPACE] to crouch, let go to ollie", "Press J in the air for a kickflip",
+#else
     static const char *H1[] = {"Press W to push", "Hold SPACE to crouch, let go to ollie", "Press J in the air for a kickflip",
+#endif
                                "Land an ollie on a rail or ledge to grind it"};
     const int N = 4;
     if (len(s.vel) > 3) did |= 1;
@@ -71002,13 +71124,25 @@ struct Hud {
   Lesson book[L_N] = {{"Swim to a bank or a wall, press SPACE to climb out", false, 0, -999},
                       {"Hurt? Eat a hot dog from a cart", false, 0, -999},
                       {"A spray shop takes the stars off. Look for the blue can on the map", false, 0, -999},
+#ifdef GAME_PORT
+                      {"Hold Q to aim, press J to fire. Tap the weapon at the top to change it", false, 0, -999},
+#else
                       {"Hold Q to aim, press J to fire. [1] to [4] change weapons", false, 0, -999},
+#endif
                       {"Press SPACE at a wall or a fence to climb it", false, 0, -999},
                       {"Press F next to any car to take it", false, 0, -999},
                       {"Press B for the next radio station", false, 0, -999},
+#ifdef GAME_PORT
+                      {"In the air: [S] [W] flip the bike, the other buttons are tricks", false, 0, -999},
+#else
                       {"In the air: [S] [W] flip the bike, [J] [K] [L] are tricks", false, 0, -999},
+#endif
                       {"Hold SHIFT when you land: a manual keeps the combo going", false, 0, -999},
+#ifdef GAME_PORT
+                      {"Tap the radar for the city map: jobs, shops, your own pin", false, 0, -999}};
+#else
                       {"Press M for the city map: jobs, shops, your own pin", false, 0, -999}};
+#endif
   int lesson = -1;
   float lessonT = 0, quiet = 0, wallT = 0;
   std::string heard;
@@ -71111,7 +71245,11 @@ struct Hud {
   }
 
   // ---- one frame ----
+#ifdef GAME_PORT
+  float playT = 0, modeT = 0, sceneA = 0, stripA = 0, promptT = 0, prompts = 0, rideA = 0, stillT = 0;
+#else
   float playT = 0, modeT = 0, sceneA = 0, stripA = 1, promptT = 0, prompts = 0, rideA = 0, stillT = 0;
+#endif
   int guideWas = -1;
   long promptOf = -1, hushed = -1;
   std::string rideName;
@@ -71152,7 +71290,16 @@ struct Hud {
     bool over = hero.dead || hero.busted;
     Ink::Dim all(ink, over ? sat(1 - hero.deadT * 2.5f) : 1);
     corner(dt);
+#ifdef GAME_PORT
+    {  // the dial goes under the money, a size smaller: the pedals have its corner
+      const float r = 84, small = .74f, cx = ink.W - 28 - r, cy = ink.H - 28 - r;
+      Shift up(*this, ink.W - 28 - r * small - cx, cornerY + 24 + r * small - cy);
+      Ink::Turn size(ink, cx, cy, 0, small);
+      dial(s, dt);
+    }
+#else
     dial(s, dt);
+#endif
     float yc;
     {
       Ink::Dim calm(ink, 1 - helpA);
@@ -71161,6 +71308,9 @@ struct Hud {
     }
     // left column. Advice waits while a big title needs the room
     {
+#ifdef GAME_PORT
+      Shift column(*this, 172, 0);  // the map has the corner
+#endif
       float y = score(k, s, dt, 24);
       Ink::Dim calm(ink, 1 - helpA);
       y = task(y, dt);
@@ -71190,19 +71340,28 @@ struct Hud {
       promptT = damp(promptT, show ? 1.f : 0.f, 10, dt);
       if (promptT > .02f) {
         const char *m = k.last.bail ? "Watch the slam" : "Watch it again";
-        float x = 28 - 40 * (1 - promptT), w = 58 + ink.width(FN_BODY, 18, m);
+        const float wider = ink.keyW("Z", 15) - 15 * 1.72f;
+        float x = 28 - 40 * (1 - promptT), w = 58 + wider + ink.width(FN_BODY, 18, m);
         Ink::Dim d(ink, promptT);
         ink.plate(x, y, w, 34, .80f, 8);
         ink.key(x + 12, y + 17, "Z", 15, fmodf(t, 1.f) < .5f ? Ink::PAPER : Ink::CAB);
-        ink.text(FN_BODY, 18, x + 46, y + 17.5f, C(0xffffff), m);
+        ink.text(FN_BODY, 18, x + 46 + wider, y + 17.5f, C(0xffffff), m);
         take(x, y, w, 34);
+#ifdef GAME_PORT
+        if (show) replayOffer = {x + takeX, y + takeY, w, 34};
+#endif
         y += 43;
       }
       notes(k, y + 2);
     }
     // from the foot of the screen upwards
     float yb = H - 14;
+#ifdef GAME_PORT
+    bool strips = false;  // the buttons say what there is to press
+    prompt = replayOffer = {0, 0, 0, 0};
+#else
     bool strips = (playT < 240 || modeT < 20 || stillT > 6) && !over;
+#endif
     stripA = damp(stripA, strips ? 1.f : 0.f, 6, dt);
     const float side = 28 + 168 + 14, dialSide = dialA > .5f ? side + (s.mode == PM_CAR ? 58 : 0) : 28;
     float x0 = side, x1 = ink.W - dialSide;
@@ -71235,11 +71394,15 @@ struct Hud {
       if (rideA > .02f) {
         Ink::Dim d(ink, rideA);
         std::string m = std::string(stealing ? "Steal the " : "Take the ") + rideName;
-        float w = ink.width(FN_BODY, 19, m) + 58;
+        const float wider = ink.keyW("F", 15.5f) - 15.5f * 1.72f;  // a keycap with a word on it
+        float w = ink.width(FN_BODY, 19, m) + 58 + wider;
         ink.plate(X - w * .5f, yb - 36, w, 34, .82f, 8);
         ink.key(X - w * .5f + 12, yb - 19, "F", 15.5f, Ink::CAB);
-        ink.text(FN_BODY, 19, X - w * .5f + 46, yb - 18.5f, C(0xffffff), m);
+        ink.text(FN_BODY, 19, X - w * .5f + 46 + wider, yb - 18.5f, C(0xffffff), m);
         take(X - w * .5f, yb - 36, w, 34);
+#ifdef GAME_PORT
+        if (ride) prompt = {X - w * .5f, yb - 36, w, 34};
+#endif
         yb -= 42 * rideA;
       }
       around(k, s);
@@ -71316,6 +71479,10 @@ struct Hud {
     std::string pts = !r.tag.empty() ? r.tag : r.rec.bail ? "SLAM" : r.rec.pts > 0 ? commas(r.rec.pts) + " PTS" : "REPLAY";
     ink.text(FN_STEN, 24, x, my, C(r.rec.bail ? 0xff6a4c : Ink::CAB), pts);
     float q = W_ - x;
+#ifdef GAME_PORT
+    (void)go_;
+    q -= 320;  // the two buttons of the touch controls
+#else
     for (auto &e : {KeyRow{"Z", "New angles"}, KeyRow{"SPACE", go_}}) {
       q -= ink.width(FN_BODY, 17, e.d);
       ink.text(FN_BODY, 17, q, my, C(Ink::PAPER), e.d);
@@ -71323,6 +71490,7 @@ struct Hud {
       ink.key(q, my, e.k, 13);
       q -= 20;
     }
+#endif
     float x0 = x + ink.width(FN_STEN, 24, pts) + 24, x1 = q - 4, z = 29, fw = ink.width(FN_MARK, z, r.rec.title), side = std::max(x0, W_ - x1);
     bool mid = fw < W_ - 2 * side;
     float room = mid ? W_ - 2 * side : x1 - x0;
@@ -72230,6 +72398,10 @@ struct Chart {
       ink.text(FN_BODY, 15.5f, lx + 48, yy, Ink::C(Ink::PAPER), leg[i].second);
     }
     float x = 28, y = H - 27;
+#ifdef GAME_PORT
+    ink.text(FN_BODY, 16, x, y, Ink::C(Ink::PAPER), "Drag to move, pinch to zoom, tap to set or remove a pin");
+    (void)x;
+#else
     struct K {
       const char *k, *d;
     };
@@ -72240,6 +72412,7 @@ struct Chart {
       ink.text(FN_BODY, 16, x, y, Ink::C(Ink::PAPER), e.d);
       x += ink.width(FN_BODY, 16, e.d) + 24;
     }
+#endif
     {
       float m = 200 * k > 170 ? 91.44f : 182.88f, L = m * k;
       x = W_ - 30 - L;
@@ -72806,12 +72979,29 @@ struct Front {
       case 5:
         sky = (sky + d + 4) % 4;
         break;
+#ifdef GAME_PORT
+      case 6:
+        portSetQuality((portQuality() + d + 4) % 4);
+        break;
+      case 7:
+        portShowRate(!portShowsRate());
+        break;
+#endif
     }
   }
-  static const int OPT_N = 6;
+#ifdef GAME_PORT
+  static const int OPT_N = 8, OPT_PITCH = 42;  // two more: how much the phone should draw, and the frame rate
+#else
+  static const int OPT_N = 6, OPT_PITCH = 48;
+#endif
   std::string optValue(int i) const {
     static const char *D[] = {"DAWN", "MORNING", "NOON", "AFTERNOON", "GOLDEN HOUR", "NIGHT", "MIDNIGHT"}, *S[] = {"AS IT COMES", "CLEAR", "RAIN", "FOG"},
                       *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"};
+#ifdef GAME_PORT
+    static const char *Q[] = {"AUTO", "BATTERY SAVER", "SMOOTH", "SHARP"};
+    if (i == 6) return Q[portQuality()];
+    if (i == 7) return portShowsRate() ? "ON" : "OFF";
+#endif
     return i == 0   ? snd.music ? "ON" : "OFF"
            : i == 1 ? shake ? "ON" : "OFF"
            : i == 2 ? invert ? "ON" : "OFF"
@@ -72841,7 +73031,11 @@ struct Front {
     if (!asked) return "";
     if (id == 7) return "The new game takes the place of the saved one.";
     if (id == 5 && !title)
+#ifdef GAME_PORT
+      return saves.lost          ? "The save file cannot be written on this phone."
+#else
       return saves.lost          ? "The save file cannot be written on this Mac."
+#endif
              : missions.cur >= 0 ? "The job you are on starts over next time."
                                  : "Next time you start at home, with all you have.";
     return "";
@@ -73070,8 +73264,12 @@ struct Front {
       ink.box(0, 0, W_, H, 0, C(Ink::NIGHT, .40f));
       ink.side(0, 0, W_ * .75f, H, C(Ink::NIGHT, .72f), C(Ink::NIGHT, 0));
     }
+#ifdef GAME_PORT
+    const float bx = 392, bw = std::min(W_ - bx - 44, 900.f), by = page == OPTIONS ? (title ? 214 : 130) : title ? 262 : 160,
+#else
     const float bx = 392, bw = std::min(W_ - bx - 44, 900.f), by = title ? 262 : 160,
-                bh = std::min(H - by - 74, page == OPTIONS ? 98 + OPT_N * 48 - 14.f
+#endif
+                bh = std::min(H - by - 74, page == OPTIONS ? 98 + OPT_N * OPT_PITCH - 14.f
                                            : page == STATS ? 404.f
                                                            : 999.f);
     if (title) {
@@ -73089,7 +73287,14 @@ struct Front {
       column(74, 200, 1);
     }
     if (page == HOME) {
+#ifdef GAME_PORT
+      if (title)
+        foot({{"TAP", "Choose"}});
+      else
+        foot({{"TAP", "Choose"}, {"ESC", "Back to the street"}});
+#else
       foot({{"W S", "Choose"}, {"ENTER", "Select"}, title ? KeyRow{"MOUSE", "Works too"} : KeyRow{"ESC", "Back to the street"}});
+#endif
       if (W_ < 660) return;
       if (!title)
         summary(W_ - 340, 200, 296);
@@ -73104,6 +73309,17 @@ struct Front {
     if (page == KEYS) keys(bx, by, bw, bh);
     if (page == OPTIONS) options(bx, by, bw);
     if (page == STATS) stats(bx, by, bw);
+#ifdef GAME_PORT
+    const float ex = bx + bw - 104;
+    ink.key(ex, by + 30, "ESC", 17);
+    spots.push_back({ex - 20, by, 124, 64, 99});
+    if (page == KEYS)
+      foot({{"TAP", "a picture for another list"}, {"ESC", "Back"}});
+    else if (page == OPTIONS)
+      foot({{"TAP", "a row: left half back, right half on"}, {"ESC", "Back"}});
+    else
+      foot({{"ESC", "Back"}});
+#else
     const float ex = bx + bw - 96;
     ink.text(FN_BODY, 15, ex + 40, by + 24, C(Ink::PAPER, .8f), "Back");
     ink.key(ex, by + 24, "ESC", 11.5f);
@@ -73114,6 +73330,7 @@ struct Front {
       foot({{"W S", "Choose"}, {"A D", "Change"}, {"ESC", "Back"}});
     else
       foot({{"ESC", "Back"}});
+#endif
   }
   void keys(float x, float y, float w, float h) {
     const KeySheet &k = keySheet(tab);
@@ -73132,14 +73349,19 @@ struct Front {
     Hud::list(tab, x + 26, y + 84, w - 50, h - 92, z);
   }
   void options(float x, float y, float w) {
+#ifdef GAME_PORT
+    static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Look speed", "Time of day", "Weather", "Graphics", "Show frame rate"};
+    static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN, IC_STAR, IC_CHEV};
+#else
     static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather"};
     static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN};
+#endif
     ink.text(FN_STEN, 25, x + 28, y + 32, C(Ink::CAB), "HOW YOU LIKE IT");
     ink.checkRow(x + 22, y + 56, w - 44, 3.6f, .85f);
     const float vw = 236, vx = x + w - vw - 30;
     valueX = vx + vw * .5f;
     for (int i = 0; i < OPT_N; i++) {
-      float yy = y + 98 + i * 48;
+      float yy = y + 98 + i * OPT_PITCH;
       bool on = i == opt;
       if (on) ink.box(x + 18, yy - 21, w - 36, 42, 8, C(0x34313b));
       ink.icon(I[i], x + 46, yy, 23, C(on ? Ink::CAB : Ink::PAPER));
@@ -73147,7 +73369,7 @@ struct Front {
       ink.box(vx, yy - 15, vw, 30, 6, C(on ? Ink::CAB : 0x24222a));
       ink.text(FN_CAPS, 17, vx + vw * .5f, yy + .5f, C(on ? Ink::NIGHT : Ink::PAPER), optValue(i), 0);
       for (float s : {-1.f, 1.f}) ink.icon(IC_CHEV, vx + vw * .5f + s * (vw * .5f - 15), yy, 12, C(on ? Ink::NIGHT : Ink::DUST), Ink::Fx(), s * PI / 2);
-      spots.push_back({x + 18, yy - 23, w - 36, 46, 200 + i});
+      spots.push_back({x + 18, yy - OPT_PITCH / 2 + 1, w - 36, OPT_PITCH - 2, 200 + i});
     }
   }
   static std::string miles(double m) { return m * 6.2137e-4 < 10 ? fmt("%.2f mi", m * 6.2137e-4) : fmt("%.1f mi", m * 6.2137e-4); }
@@ -73180,11 +73402,19 @@ struct Front {
       ink.text(FN_STEN, 20, x + w - 18, yy, C(0xffffff), f[pick[i]].second, 1);
     }
     if (!gDash.task.empty()) {
+#ifdef GAME_PORT
+      const auto l = Hud::set(18, gDash.task, w - 40);  // the keys it names are the buttons
+#else
       auto l = ink.wrap(FN_BODY, 18, gDash.task, w - 60);
+#endif
       float yy = y - 28 + h + 12, hh = 16 + l.size() * 22.f;
       ink.plate(x, yy, w, hh, .80f, 7);
       ink.stripes(x, yy, 9, hh, 0, 11, C(Ink::CAB), C(Ink::NIGHT));
+#ifdef GAME_PORT
+      for (size_t i = 0; i < l.size(); i++) Hud::lay(l[i], x + 24, yy + 19 + i * 22, 18, C(Ink::PAPER));
+#else
       for (size_t i = 0; i < l.size(); i++) ink.text(FN_BODY, 18, x + 24, yy + 19 + i * 22, C(Ink::PAPER), l[i]);
+#endif
     }
   }
   void stats(float x, float y, float w) {
@@ -73322,9 +73552,17 @@ struct Front {
       player.sight(v);
       ui.flush(fb, pw, ph);
       hud.live(sk8, s, v, dt);
+#ifdef GAME_PORT
+      hud.take(20, 0, 184, 206);
+#else
       hud.take(20, ink.H - 206, 184, 206);
+#endif
       Ink::Dim d(ink, (hero.dead || hero.busted ? sat(1 - hero.deadT * 2.5f) : 1.f) * (1 - hud.sceneA));
+#ifdef GAME_PORT
+      chart.radar(s, v, dt, 28 + 84, 28 + 84, 84, ink.dim);
+#else
       chart.radar(s, v, dt, 28 + 84, ink.H - 28 - 84, 84, ink.dim);
+#endif
     }
     if (play && places.dark() > 0) ink.box(0, 0, ink.W, ink.H, 0, Ink::C(0x000000, places.dark()));
     if (play && missions.roll > 5 && !missions.talking()) credits(missions.roll - 5);
@@ -73334,6 +73572,9 @@ struct Front {
     }
     if (tape) hud.tape(replay, dt);
     if (!play && !tape) draw(s, dt);
+#ifdef GAME_PORT
+    portOverlay();
+#endif
     ink.flush();
   }
 };
@@ -74086,7 +74327,7 @@ struct Pacer {
   }
 };
 
-#ifndef GAME_TEST
+#if !defined(GAME_TEST) && !defined(GAME_PORT)
 // ---- Cocoa, spoken through the Objective-C runtime --------------------------
 template <class Ret, class... A>
 static Ret msg(id o, const char *s, A... a) {
