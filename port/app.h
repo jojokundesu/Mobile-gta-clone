@@ -173,19 +173,30 @@ struct App {
       countedAt = now_;
     }
   }
+  // At the top: the bottom of the screen belongs to the subtitles.
   void readout() const {
     if (!rate) return;
     static const char *const MODE[] = {"AUTO", "BATTERY SAVER", "SMOOTH", "SHARP"};
-    auto line = [](int up, const std::string &text) { ink.text(FN_CAPS, 13, ink.W * .5f, ink.H - 9 - up * 15.f, Ink::C(0xffffff, .85f), text, 0, Hud::ol(1.6f)); };
     float all = 0;
     for (int i = PS_SHADOW; i <= PS_UI; i++) all += stageMs[i];
-    line(all > 0 ? 3 : 0, fmt("%.0f FPS   %d x %d on %d x %d   %s%s%s", fps, R.W, R.H, pw, ph, MODE[quality], R.lite && quality != 1 ? ", less detail" : "",
-                              half && quality != 1 ? ", at most 30" : ""));
-    if (all <= 0) return;
-    line(2, chip);
-    line(1, fmt("graphics ms: shadows %.0f  mirror %.0f  scene %.0f  effects %.0f  grade %.0f  screen %.0f", stageMs[PS_SHADOW], stageMs[PS_MIRROR],
-                stageMs[PS_SCENE], stageMs[PS_SSR] + stageMs[PS_AIR] + stageMs[PS_METER] + stageMs[PS_AO] + stageMs[PS_BLOOM], stageMs[PS_POST], stageMs[PS_UI]));
-    line(0, fmt("processor ms %.0f   chip's own clock ms %.0f", cpuMs, R.gpuMs));
+    std::vector<std::string> line = {fmt("%.0f FPS   %d x %d on %d x %d   %s%s%s", fps, R.W, R.H, pw, ph, MODE[quality],
+                                         R.lite && quality != 1 ? ", less detail" : "", half && quality != 1 ? ", at most 30" : "")};
+    if (all > 0) {
+      line.push_back(chip);
+      line.push_back(fmt("graphics ms: shadows %.0f  mirror %.0f  scene %.0f  effects %.0f  grade %.0f  screen %.0f", stageMs[PS_SHADOW],
+                         stageMs[PS_MIRROR], stageMs[PS_SCENE], stageMs[PS_SSR] + stageMs[PS_AIR] + stageMs[PS_METER] + stageMs[PS_AO] + stageMs[PS_BLOOM],
+                         stageMs[PS_POST], stageMs[PS_UI]));
+      line.push_back(fmt("processor ms %.0f   chip's own clock ms %.0f", cpuMs, R.gpuMs));
+    }
+    float wide = 0;
+    std::vector<float> size;  // a chip with a long name gets small letters: the buttons stand on both sides
+    for (auto &t : line) {
+      const float w = ink.width(FN_CAPS, 13, t), k = std::min(1.f, 280 / std::max(1.f, w));
+      size.push_back(13 * k);
+      wide = std::max(wide, w * k);
+    }
+    ink.shade(ink.W * .5f - wide * .5f - 10, 3, wide + 20, line.size() * 15.f + 4, 8, 6, Ink::C(Ink::NIGHT, .6f));
+    for (size_t i = 0; i < line.size(); i++) ink.text(FN_CAPS, size[i], ink.W * .5f, 12 + i * 15.f, Ink::C(0xffffff, .9f), line[i], 0, Hud::ol(1.6f));
   }
 
   // Writes the game down now: a phone may end an app in the background without another word.
