@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Installs the APK on an emulator and plays a little: the title, a push along the street, the pause menu, away to the home screen and back,
+# and a second start from the saved game. Screenshots and logs go to out/. Fails if the game does not get that far, or crashes.
+#   bash .github/emulator-test.sh build/Gridlock02.apk
+set -uo pipefail
+APK=${1:?usage: emulator-test.sh APK}
+PKG=io.github.jojokundesu.gridlock
+IMG='system-images;android-34;google_apis;x86_64'
+export ANDROID_AVD_HOME=$HOME/.android/avd
+export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
+mkdir -p out "$ANDROID_AVD_HOME"
+
+yes | sdkmanager --licenses > /dev/null 2>&1 || true  # "yes" ends with a broken pipe
+sdkmanager --install platform-tools emulator "$IMG" > /tmp/sdk.txt 2>&1 || { tail -n 40 /tmp/sdk.txt; exit 1; }
+echo no | avdmanager create avd --force -n test -k "$IMG" > /dev/null || exit 1
+cfg=$ANDROID_AVD_HOME/test.avd/config.ini
+sed -i '/^hw\.lcd\.\|^skin\.\|^hw\.ramSize\|^hw\.cpu\.ncore\|^hw\.keyboard\|^hw\.gpu/d' "$cfg"
+cat >> "$cfg" <<'EOF'
+hw.lcd.width=960
+hw.lcd.height=540
+hw.lcd.density=200
+hw.ramSize=4096
+hw.cpu.ncore=4
+hw.gpu.enabled=yes
+hw.keyboard=yes
+skin.name=960x540
+skin.path=960x540
+EOF
+adb start-server > /dev/null 2>&1  # not from a pipe: the server would keep it open
+emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature GLESDynamicVersion > out/emulator.txt 2>&1 &
+
+alive() { adb shell pidof $PKG > /dev/null; }
+log() { adb logcat -d -s gridlock; }
+shot() { adb exec-out screencap -p > "out/$1.png"; echo "shot $1 at ${SECONDS}s"; }
+finish() {
+  local status=$?
+  if [ $status != 0 ]; then
+    echo "::error::the emulator test failed"
+    timeout 60 adb exec-out screencap -p > out/failed.png
+  fi
+  timeout 60 adb logcat -d > /tmp/logcat.txt
+  grep -E "gridlock|AndroidRuntime|DEBUG *:|Fatal signal|ANR in|lowmemorykiller|am_crash|am_anr" /tmp/logcat.txt | tail -n 1500 >> out/logcat.txt
+  log 2> /dev/null | tail -n 40
+  timeout 30 adb emu kill > /dev/null 2>&1
+  exit $status
+}
+trap finish EXIT
+fail() { echo "::error::$1"; exit 1; }
+
+# waits for a line of the game's log; gives up when the game dies, says it cannot run, or time is up
+await() {  # pattern seconds
+  local end=$((SECONDS + $2))
+  while [ $SECONDS -lt $end ]; do
+    log | grep -qE "$1" && { echo "'$1' at ${SECONDS}s"; return 0; }
+    if adb logcat -d -s gridlock:E | grep -q " E "; then fail "the game reports: $(adb logcat -d -s gridlock:E | grep ' E ' | head -n 3)"; fi
+    alive || fail "the game is gone while waiting for '$1'"
+    sleep 5
+  done
+  fail "no '$1' after $2 s"
+}
+
+timeout 600 adb wait-for-device || fail "no emulator"
+timeout 600 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 3; done' || fail "the emulator did not boot"
+echo "booted at ${SECONDS}s, ES $(adb shell getprop ro.opengles.version)"
+adb shell settings put secure immersive_mode_confirmations confirmed
+adb shell settings put global hide_error_dialogs 1  # "System UI isn't responding" on a busy emulator
+for s in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $s 0; done
+adb shell input keyevent KEYCODE_WAKEUP
+adb shell wm dismiss-keyguard
+sleep 30  # let the system settle
+adb logcat -G 16M
+adb logcat -c
+adb install -r "$APK" || fail "the APK does not install"
+adb shell am start -W -n $PKG/.MainActivity
+await 'ready in' 900
+sleep 30
+shot 1-title
+
+# positions as on the game's canvas, 720 high
+H=$(log | grep -oE "window [0-9]+ x [0-9]+" | head -n 1 | awk '{print $4}')
+px() { echo $(($1 * ${H:-540} / 720)); }
+adb shell input tap $(px 110) $(px 356)  # PLAY
+await 'mode 1 ' 300
+sleep 60
+shot 2-play
+adb shell input motionevent DOWN $(px 186) $(px 570)  # the stick, pushed forward
+sleep 3
+adb shell input motionevent MOVE $(px 186) $(px 490)
+sleep 45
+shot 3-moving
+adb shell input motionevent UP $(px 186) $(px 490)
+sleep 10
+adb shell input keyevent KEYCODE_BACK
+await 'mode 3 ' 300
+sleep 30
+shot 4-pause
+adb shell input keyevent KEYCODE_HOME
+sleep 30
+alive || fail "the game died in the background"
+adb shell am start -n $PKG/.MainActivity
+sleep 45
+shot 5-back
+alive || fail "the game died on coming back"
+adb shell dumpsys meminfo $PKG > out/meminfo.txt
+adb shell am force-stop $PKG
+sleep 5
+adb logcat -d -s gridlock >> out/logcat.txt
+adb logcat -c
+adb shell am start -W -n $PKG/.MainActivity  # again, now from the saved game
+await 'ready in' 900
+sleep 30
+shot 6-again
+echo "all well at ${SECONDS}s"

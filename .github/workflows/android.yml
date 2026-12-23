@@ -1,0 +1,79 @@
+# Builds the Android APK, tries it on an emulator, and publishes it as the release "android".
+name: Android
+
+on:
+  push:
+    paths: [gridlock.cpp, "port/**", "android/**", ".github/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # for the release
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      # android/sideload.p12 is public. To sign with a private key instead, add the repository secrets
+      # ANDROID_KEYSTORE (a PKCS12 file in base64) and ANDROID_KEYSTORE_PASSWORD.
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "$KEY" | base64 -d > "$RUNNER_TEMP/key.p12"
+            echo "KEYSTORE=$RUNNER_TEMP/key.p12" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build
+        run: |
+          mkdir -p out
+          VERSION_CODE=$GITHUB_RUN_NUMBER bash android/build.sh 2>&1 | tee out/build.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Gridlock02
+          path: build/Gridlock02.apk
+
+      - name: Let the emulator use the processor's virtualisation
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Try it on an emulator
+        timeout-minutes: 60
+        run: bash .github/emulator-test.sh build/Gridlock02.apk 2>&1 | tee out/test.txt
+
+      - name: Screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: emulator
+          path: out/
+
+      - name: Report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/report.sh
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete android --yes --cleanup-tag || true
+          gh release create android build/Gridlock02.apk --target "$GITHUB_SHA" \
+            --title "Gridlock '02 for Android (1.0.$GITHUB_RUN_NUMBER)" --notes-file android/RELEASE.md
