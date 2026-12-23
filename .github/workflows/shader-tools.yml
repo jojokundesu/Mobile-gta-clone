@@ -45,33 +45,6 @@ jobs:
           ls /opt/mesa/lib /opt/mesa/lib/* > libs.txt 2>&1 || true
           echo "::notice::$(tr '\n' ' ' < libs.txt | head -c 1500)"
 
-      - name: Try it
-        run: |
-          mkdir -p /tmp/t && cd /tmp/t
-          printf '#version 310 es\nlayout(location=0) in vec4 p;\nout highp vec2 u;\nvoid main(){ u=p.zw; gl_Position=vec4(p.xy,0.,1.); }\n' > 0.vert
-          printf '#version 310 es\nprecision highp float;\nin vec2 u;\nuniform sampler2D s;\nlayout(location=0) out vec4 c;\nvoid main(){ vec4 a=texture(s,u); c=a*a+sin(u.x); }\n' > 0.frag
-          cat > s.cpp <<'EOF'
-          #include <EGL/egl.h>
-          #include <EGL/eglext.h>
-          #include <GLES3/gl31.h>
-          #include <GLES2/gl2ext.h>
-          #include <cstdio>
-          int main() {
-            auto platform = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
-            EGLDisplay d = platform(0x31DD, EGL_DEFAULT_DISPLAY, nullptr);
-            if (!eglInitialize(d, nullptr, nullptr)) return puts("no EGL"), 1;
-            eglBindAPI(EGL_OPENGL_ES_API);
-            const EGLint a[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE, EGL_NONE};
-            EGLContext c = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, a);
-            if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) return puts("no context"), 1;
-            printf("%s | %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
-          }
-          EOF
-          g++ -I/opt/mesa/include s.cpp -L/opt/mesa/lib -lEGL -lGLESv2 -o s
-          ls /opt/mesa/lib/*shim* > shim.txt || { echo "::error::no shim"; exit 1; }
-          LD_LIBRARY_PATH=/opt/mesa/lib LD_PRELOAD=$(head -n1 shim.txt) FD_GPU_ID=610 EGL_LOG_LEVEL=debug ./s > run.log 2>&1 || true
-          echo "::notice::$(cat shim.txt run.log | tail -c 3000 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')"
-
       - name: Hand over
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,7 +55,7 @@ jobs:
             LD_LIBRARY_PATH=/opt/mesa/lib ldd "$f" | awk '/=> \//{print $3}' | grep -v -E '/opt/mesa|libc\.so|libm\.so|libpthread|libdl\.so|librt\.so' | while read -r dep; do cp -L -n "$dep" /tmp/out/lib/ || true; done
           done
           strip --strip-unneeded $(find /tmp/out -name '*.so*' -type f) || true
-          cp -a /opt/mesa/include /tmp/out/include
+          [ -d /opt/mesa/include ] && cp -a /opt/mesa/include /tmp/out/include || true
           cd /tmp/out && tar cJf /tmp/mesa.tar.xz .
           ls -la /tmp/mesa.tar.xz
           cd /tmp && split -b 30M mesa.tar.xz part.
