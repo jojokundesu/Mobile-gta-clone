@@ -45,7 +45,7 @@ public final class MainActivity extends NativeActivity {
     runOnUiThread(new Runnable() {
       @Override
       public void run() {
-        new AlertDialog.Builder(MainActivity.this)
+        new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Gridlock '02 cannot run")
             .setMessage(why)
             .setCancelable(false)

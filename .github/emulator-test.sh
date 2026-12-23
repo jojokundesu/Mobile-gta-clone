@@ -26,9 +26,6 @@ hw.keyboard=yes
 skin.name=960x540
 skin.path=960x540
 EOF
-adb start-server > /dev/null 2>&1  # not from a pipe: the server would keep it open
-emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature GLESDynamicVersion > out/emulator.txt 2>&1 &
-
 alive() { adb shell pidof $PKG > /dev/null; }
 log() { adb logcat -d -s gridlock; }
 shot() { adb exec-out screencap -p > "out/$1.png"; echo "shot $1 at ${SECONDS}s"; }
@@ -59,9 +56,28 @@ await() {  # pattern seconds
   fail "no '$1' after $2 s"
 }
 
-timeout 600 adb wait-for-device || fail "no emulator"
-timeout 600 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 3; done' || fail "the emulator did not boot"
-echo "booted at ${SECONDS}s, ES $(adb shell getprop ro.opengles.version)"
+# the game needs OpenGL ES 3.1, which not every way of emulating the graphics chip offers: take the first that does
+adb start-server > /dev/null 2>&1  # not from a pipe: the server would keep it open
+{ sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgl1-mesa-dri; } > /tmp/apt.txt 2>&1 || tail -n 5 /tmp/apt.txt
+Xvfb :99 > /dev/null 2>&1 &
+export DISPLAY=:99
+es=0
+for gpu in swangle_indirect host lavapipe swiftshader_indirect; do
+  emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu $gpu -feature GLESDynamicVersion > out/emulator-$gpu.txt 2>&1 &
+  pid=$!
+  for i in $(seq 140); do
+    [ "$(adb shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && es=$(adb shell getprop ro.opengles.version | tr -d '\r') && break
+    kill -0 $pid 2> /dev/null || break
+    sleep 3
+  done
+  echo "gpu $gpu: ES $es at ${SECONDS}s"
+  [ "${es:-0}" -ge 196609 ] && break
+  es=0
+  timeout 30 adb emu kill > /dev/null 2>&1
+  for i in $(seq 30); do kill -0 $pid 2> /dev/null || break; sleep 2; done
+  kill -9 $pid 2> /dev/null
+done
+[ "$es" != 0 ] || fail "no emulated graphics chip with OpenGL ES 3.1"
 adb shell settings put secure immersive_mode_confirmations confirmed
 adb shell settings put global hide_error_dialogs 1  # "System UI isn't responding" on a busy emulator
 for s in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $s 0; done
