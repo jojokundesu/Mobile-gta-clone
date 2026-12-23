@@ -4,8 +4,11 @@ import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.DialogInterface;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 /** The window around the native game (android/main.cpp): the whole screen, kept on, and a place to say what went wrong. */
@@ -22,16 +25,32 @@ public final class MainActivity extends NativeActivity {
   }
 
   @Override
+  protected void onResume() {
+    super.onResume();
+    wholeScreen();
+  }
+
+  @Override
   public void onWindowFocusChanged(boolean focused) {
     super.onWindowFocusChanged(focused);
     if (focused) wholeScreen();
   }
 
-  @SuppressWarnings("deprecation")  // the newer way needs Android 11
+  /** No status bar and no navigation buttons; a swipe from an edge shows them for a moment. */
+  @SuppressWarnings("deprecation")  // the older way, for before Android 11
   private void wholeScreen() {
-    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
-        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    if (Build.VERSION.SDK_INT >= 30) {
+      getWindow().setDecorFitsSystemWindows(false);
+      WindowInsetsController bars = getWindow().getInsetsController();
+      if (bars != null) {
+        bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        bars.hide(WindowInsets.Type.systemBars());
+      }
+    } else {
+      getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
   }
 
   /** Called from the game's thread. */

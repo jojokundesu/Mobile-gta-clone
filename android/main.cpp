@@ -63,7 +63,8 @@ static jobject instance;           // a global reference to its Java object
 // ---- what stays -----------------------------------------------------------------
 static JavaVM *vm;
 static AAssetManager *assets;  // the application's, not one activity's
-static std::string dir;
+static std::string dir;        // the saved game and the options, which the system backs up
+static std::string here;       // notes about this phone, which must not travel to another in a backup
 
 // ---- the game thread's own ----------------------------------------------------
 static JNIEnv *env;
@@ -80,7 +81,7 @@ static int cap = 0;               // the most lines the picture has
 
 static bool resumed = false, resized = false, started = false, loading = false, finishing = false;
 
-static std::string marker() { return dir + "/loading"; }  // there while the world is built: if it is still there at the next start, that one died
+static std::string marker() { return here + "/loading"; }  // there while the world is built: if it is still there at the next start, that one died
 static void mark(bool on) {
   if (!on)
     remove(marker().c_str());
@@ -304,6 +305,7 @@ static void *run(void *) {
   vm->AttachCurrentThread(&env, &args);
   pthread_setname_np(pthread_self(), "game");
   mkdir(dir.c_str(), 0700);
+  mkdir(here.c_str(), 0700);
   while (!(window && resumed)) pump(true);
   eglStart();
   surfaceUp();
@@ -317,7 +319,7 @@ static void *run(void *) {
 
   // Short of memory, or the last start died while building the world: half-size textures from now on.
   const double gb = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGE_SIZE) / (1 << 30);
-  const std::string small = dir + "/small";
+  const std::string small = here + "/small";
   if (access(marker().c_str(), F_OK) == 0)
     if (FILE *f = fopen(small.c_str(), "w")) fclose(f);
   portCaps.lowMemory = gb < 5.5 || access(small.c_str(), F_OK) == 0;
@@ -415,6 +417,7 @@ static void onPause(ANativeActivity *) {
   postAndWait(Msg::PAUSE, 2000);
 }
 static void onFocus(ANativeActivity *, int focused) {
+  LOG("focus %d", focused);
   if (!focused) post(Msg::BLUR);
 }
 static void onWindow(ANativeActivity *, ANativeWindow *w) {
@@ -517,6 +520,7 @@ extern "C" JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *, s
   running = true;
   host::vm = a->vm;
   host::dir = a->internalDataPath;
+  host::here = host::dir.substr(0, host::dir.find_last_of('/')) + "/no_backup";  // what Context.getNoBackupFilesDir() returns
   JNIEnv *e = a->env;
   const jobject application = e->CallObjectMethod(a->clazz, e->GetMethodID(e->GetObjectClass(a->clazz), "getApplication", "()Landroid/app/Application;"));
   const jobject manager = e->CallObjectMethod(application, e->GetMethodID(e->GetObjectClass(application), "getAssets", "()Landroid/content/res/AssetManager;"));
