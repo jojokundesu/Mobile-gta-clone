@@ -73188,7 +73188,11 @@ struct Front {
         option(opt, 1);
       else if (ck && at >= 200 && at < 200 + OPT_N) {
         opt = at - 200;
+#ifdef GAME_PORT
+        option(opt, mouse.x > valueX - 160 && mouse.x < valueX ? -1 : 1);  // the arrow that points back, or anywhere else on the row
+#else
         option(opt, mouse.x < valueX ? -1 : 1);
+#endif
       }
     }
     if (esc || (ck && at == 99) || (page != OPTIONS && ok)) {
@@ -73329,7 +73333,7 @@ struct Front {
     if (page == KEYS)
       foot({{"TAP", "a picture for another list"}, {"ESC", "Back"}});
     else if (page == OPTIONS)
-      foot({{"TAP", "a row: left half back, right half on"}, {"ESC", "Back"}});
+      foot({{"TAP", "a row to change it, or an arrow"}, {"ESC", "Back"}});
     else
       foot({{"ESC", "Back"}});
 #else
