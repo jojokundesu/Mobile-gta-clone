@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the APK on an emulator and plays a little: the title, a push along the street, the pause menu, away to the home screen and back,
-# and a second start from the saved game. Screenshots and logs go to out/. Fails if the game does not get that far, or crashes.
+# the activity remade, and a second start from the saved game. Screenshots and logs go to out/. Fails if the game does not get that far, or crashes.
 #   bash .github/emulator-test.sh build/Gridlock02.apk
 set -uo pipefail
 APK=${1:?usage: emulator-test.sh APK}
@@ -48,6 +48,21 @@ finish() {
 trap finish EXIT
 fail() { echo "::error::$1"; exit 1; }
 
+# "isn't responding": a software graphics chip can keep a picture waiting longer than Android likes. Answer "Wait".
+patient() {
+  adb shell dumpsys window 2> /dev/null | grep -q "mCurrentFocus=.*Not Responding" || return 0
+  adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1
+  local b
+  b=$(adb shell cat /sdcard/ui.xml | grep -oE 'resource-id="android:id/aerr_wait"[^>]*bounds="[^"]*"' | grep -oE 'bounds="[^"]*"' | grep -oE '[0-9]+' | tr '\n' ' ')
+  if [ -n "$b" ]; then
+    set -- $b
+    adb shell input tap $((($1 + $3) / 2)) $((($2 + $4) / 2))
+    echo "answered 'isn't responding' with Wait at ${SECONDS}s"
+  fi
+}
+nap() { local end=$((SECONDS + $1)); while [ $SECONDS -lt $end ]; do patient; sleep 5; done; }
+mode() { log | grep -oE "mode [0-9]" | tail -n 1; }  # 0 title, 1 play, 3 menu
+
 # waits for a line of the game's log; gives up when the game dies, says it cannot run, or time is up
 await() {  # pattern seconds
   local end=$((SECONDS + $2))
@@ -55,6 +70,7 @@ await() {  # pattern seconds
     log | grep -qE "$1" && { echo "'$1' at ${SECONDS}s"; return 0; }
     if adb logcat -d -s gridlock:E | grep -q " E "; then fail "the game reports: $(adb logcat -d -s gridlock:E | grep ' E ' | head -n 3)"; fi
     alive || fail "the game is gone while waiting for '$1'"
+    patient
     sleep 5
   done
   fail "no '$1' after $2 s"
@@ -66,7 +82,7 @@ adb start-server > /dev/null 2>&1  # not from a pipe: the server would keep it o
 Xvfb :99 > /dev/null 2>&1 &
 export DISPLAY=:99
 es=0
-for gpu in swangle_indirect host lavapipe swiftshader_indirect; do
+for gpu in host lavapipe swangle_indirect swiftshader_indirect; do
   emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu $gpu -feature GLESDynamicVersion > out/emulator-$gpu.txt 2>&1 &
   pid=$!
   for i in $(seq 140); do
@@ -84,7 +100,6 @@ done
 [ "$es" != 0 ] || fail "no emulated graphics chip with OpenGL ES 3.1"
 adb root > /dev/null && sleep 5 && adb wait-for-device  # for the kernel's log, if something dies
 adb shell settings put secure immersive_mode_confirmations confirmed
-adb shell settings put global hide_error_dialogs 1  # "System UI isn't responding" on a busy emulator
 for s in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $s 0; done
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
@@ -99,7 +114,7 @@ label=$(adb shell ls -Zd /data/data/$PKG | awk '{print $1}')
 adb shell "mkdir -p $files && echo 'quality 1 rate 1' > $files/port.txt && chown -R $owner:$owner $files && chcon -R $label $files && ls -lZ $files"
 adb shell am start -W -n $PKG/.MainActivity
 await 'ready in' 900
-sleep 90  # the title fades in by the game's clock, which a slow picture holds back
+nap 90  # the title fades in by the game's clock, which a slow picture holds back
 shot 1-title
 
 # positions as on the game's canvas, 720 high
@@ -107,26 +122,37 @@ H=$(log | grep -oE "window [0-9]+ x [0-9]+" | head -n 1 | awk '{print $4}')
 px() { echo $(($1 * ${H:-360} / 720)); }
 adb shell input tap $(px 110) $(px 356)  # PLAY
 await 'mode 1 ' 300
-sleep 60
+nap 60
+if [ "$(mode)" = "mode 3" ]; then adb shell input keyevent KEYCODE_BACK; nap 30; fi  # paused behind a dialog
 shot 2-play
 adb shell input motionevent DOWN $(px 186) $(px 570)  # the stick, pushed forward
 sleep 3
 adb shell input motionevent MOVE $(px 186) $(px 490)
-sleep 45
+nap 45
 shot 3-moving
 adb shell input motionevent UP $(px 186) $(px 490)
-sleep 10
-adb shell input keyevent KEYCODE_BACK
+nap 10
+[ "$(mode)" = "mode 3" ] || adb shell input keyevent KEYCODE_BACK
 await 'mode 3 ' 300
-sleep 30
+nap 30
 shot 4-pause
 adb shell input keyevent KEYCODE_HOME
 sleep 30
 alive || fail "the game died in the background"
 adb shell am start -n $PKG/.MainActivity
-sleep 45
+nap 45
 shot 5-back
 alive || fail "the game died on coming back"
+# a change of the system's look makes it remake activities: the game has to carry on in the new one
+for bar in threebutton gestural; do
+  adb shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.$bar
+  nap 30
+done
+log | grep -q "another will be made" || echo "::warning::the system did not remake the activity"
+adb shell am start -n $PKG/.MainActivity
+nap 30
+shot 6-remade
+alive || fail "the game died when the activity was remade"
 adb shell dumpsys meminfo $PKG > out/meminfo.txt
 adb shell am force-stop $PKG
 sleep 5
@@ -134,6 +160,6 @@ adb logcat -d -s gridlock >> out/logcat.txt
 adb logcat -c
 adb shell am start -W -n $PKG/.MainActivity  # again, now from the saved game
 await 'ready in' 900
-sleep 30
-shot 6-again
+nap 90
+shot 7-again
 echo "all well at ${SECONDS}s"
