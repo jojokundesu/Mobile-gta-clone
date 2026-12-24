@@ -74,6 +74,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          publish() {
+            gh release create android build/Gridlock02.apk --target "$1" \
+              --title "Gridlock '02 for Android (1.0.$GITHUB_RUN_NUMBER)" --notes-file android/RELEASE.md
+          }
           gh release delete android --yes --cleanup-tag || true
-          gh release create android build/Gridlock02.apk --target "$GITHUB_SHA" \
-            --title "Gridlock '02 for Android (1.0.$GITHUB_RUN_NUMBER)" --notes-file android/RELEASE.md
+          # If the branch has moved past a commit that changed a workflow, the token may not put a tag on that commit. The branch's
+          # head is as new or newer: better a tag there than the old download gone and nothing in its place.
+          publish "$GITHUB_SHA" || publish "$GITHUB_REF_NAME"

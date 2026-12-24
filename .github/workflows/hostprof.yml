@@ -1,0 +1,148 @@
+# Tries the touch build on a software chip (Mesa llvmpipe): per-stage times, drawn triangles, shaded pixels per material
+# family, and screenshots compared with the previous commit's (PSNR). It publishes nothing; it measures.
+name: Host profile
+
+on:
+  push:
+    paths: [gridlock.cpp, "port/**", .github/workflows/hostprof.yml]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Baseline commit for the screenshot comparison (blank: the parent of HEAD)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hostprof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Software OpenGL
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libegl1-mesa-dev libgles2-mesa-dev > /dev/null
+
+      - name: The script both builds run
+        run: |
+          cat > /tmp/script.txt <<'EOF'
+          quality 0
+          frames 90
+          tap 55 178
+          frames 60
+          hour 21.17
+          weather 0 0.3 0
+          frames 30
+          shot street.ppm
+          hour 13
+          weather 0 0.1 0
+          frames 20
+          shot day.ppm
+          hour 18.6
+          weather 0 0.2 0
+          frames 20
+          shot gold.ppm
+          hour 22.5
+          weather 0.8 0.85 0.2
+          frames 20
+          shot rain_night.ppm
+          hour 19.3
+          weather 0 0.4 0.85
+          frames 20
+          shot fog_dusk.ppm
+          seat 0
+          frames 25
+          shot car.ppm
+          log
+          sim 300
+          quality 3
+          prof 3
+          EOF
+          cat /tmp/script.txt
+
+      - name: Build HEAD and run it
+        run: |
+          g++ -std=c++17 -O1 -w -I. port/host.cpp -lEGL -lGLESv2 -lpthread -ldl -o /tmp/host-head 2>&1 | tail -3
+          mkdir -p /tmp/gsave-head /tmp/shots-head
+          cd /tmp/shots-head
+          COUNT=1 LIBGL_ALWAYS_SOFTWARE=1 GRIDLOCK_ASSETS=$GITHUB_WORKSPACE/android/assets timeout 2400 /tmp/host-head /tmp/gsave-head 640 360 < /tmp/script.txt 2> /tmp/head.err || echo "::warning::head run ended with $?"
+          grep -E "^prof:|^  [a-z]|shaded|sim:|frames" /tmp/head.err | head -50 || true
+
+      - name: Build the baseline and run it
+        env:
+          BASE_IN: ${{ inputs.base }}
+        run: |
+          if [ -n "$BASE_IN" ]; then BASE=$BASE_IN;
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then BASE=${{ github.event.before }};
+          else BASE=${{ github.sha }}^; fi
+          echo "baseline: $BASE" | tee /tmp/base.txt
+          git worktree add --detach /tmp/base-tree "$BASE" > /dev/null 2>&1 || { echo "::error::no baseline to compare with"; exit 1; }
+          g++ -std=c++17 -O1 -w -I/tmp/base-tree /tmp/base-tree/port/host.cpp -lEGL -lGLESv2 -lpthread -ldl -o /tmp/host-base 2>&1 | tail -3
+          mkdir -p /tmp/gsave-base /tmp/shots-base
+          cd /tmp/shots-base
+          COUNT=1 LIBGL_ALWAYS_SOFTWARE=1 GRIDLOCK_ASSETS=/tmp/base-tree/android/assets timeout 2400 /tmp/host-base /tmp/gsave-base 640 360 < /tmp/script.txt 2> /tmp/base.err || echo "::warning::base run ended with $?"
+          grep -E "^prof:|^  [a-z]|shaded|sim:|frames" /tmp/base.err | head -50 || true
+
+      - name: Compare the pictures
+        run: |
+          python3 - <<'PYEOF'
+          import os, math
+          def read_ppm(p):
+              d = open(p, 'rb').read()
+              toks, i, out = [], 0, 0
+              while len(toks) < 4:
+                  while i < len(d) and chr(d[i]).isspace(): i += 1
+                  if d[i:i+1] == b'#':
+                      while i < len(d) and d[i:i+1] != b'\n': i += 1
+                      continue
+                  j = i
+                  while j < len(d) and not chr(d[j]).isspace(): j += 1
+                  toks.append(d[i:j]); i = j
+              i += 1
+              magic, w, h, mx = toks[0].decode(), int(toks[1]), int(toks[2]), int(toks[3])
+              if magic == 'P6':
+                  px = d[i:i + w * h * 3]
+              else:
+                  px = bytes(int(x) for x in d[i:].split()[:w * h * 3])
+              return w, h, px
+          lines = ["| scene | PSNR dB | px > 8 | px > 32 |", "|---|---|---|---|"]
+          for name in ["street", "day", "gold", "rain_night", "fog_dusk", "car"]:
+              a, b = f"/tmp/shots-base/{name}.ppm", f"/tmp/shots-head/{name}.ppm"
+              if not (os.path.exists(a) and os.path.exists(b)):
+                  lines.append(f"| {name} | missing | | |"); continue
+              wa, ha, pa = read_ppm(a); wb, hb, pb = read_ppm(b)
+              if (wa, ha) != (wb, hb) or len(pa) != len(pb):
+                  lines.append(f"| {name} | shape differs | | |"); continue
+              se = g8 = g32 = 0
+              for x, y in zip(pa, pb):
+                  e = x - y; se += e * e; g8 += abs(e) > 8; g32 += abs(e) > 32
+              n = len(pa)
+              psnr = "inf (identical)" if se == 0 else f"{10 * math.log10(255 * 255 * n / se):.1f}"
+              lines.append(f"| {name} | {psnr} | {100 * g8 / n:.2f}% | {100 * g32 / n:.2f}% |")
+          report = "\n".join(lines) + "\n"
+          open("/tmp/psnr.md", "w").write(report)
+          print(report)
+          PYEOF
+          { echo "## Screenshots vs baseline"; cat /tmp/psnr.md; echo; echo "## Headline numbers (head)"; grep -E "^prof:|^  (world|streaming|scenery|people| culling|shadows|mirror|scene|reflections|air|exposure|ambient|bloom|grade|display|waiting|shaded|sim:)" /tmp/head.err | head -40; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hostprof
+          path: |
+            /tmp/shots-head
+            /tmp/head.err
+            /tmp/base.err
+            /tmp/psnr.md
+            /tmp/base.txt

@@ -749,8 +749,8 @@ void lamps(vec3 p,vec3 n,vec3 v,float rough,float wrap,inout vec3 dif,inout vec3
   if(uGridP.w<.5) return; ivec2 c=ivec2(floor((p.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)<0||max(c.x,c.y)>=96) return; float a=max(rough*rough,.02),a2=a*a;
   for(int k=0;k<16;k++){ uint q=texelFetch(uLIdx,ivec2(c.x*4+(k>>2),c.y),0)[k&3]; if(q==0u) return; int i=int(q)-1;
     vec4 A=texelFetch(uLDat,ivec2(0,i),0); vec3 L=A.xyz-p; float d2=dot(L,L),w=1.-d2*A.w; if(w<=0.) continue; vec4 B=texelFetch(uLDat,ivec2(1,i),0); L*=inversesqrt(d2+1e-4);
-    float at=w*w/(1.+d2*A.w*7.),gz=.22,hi=24.; if(B.w>0.){ vec4 D=texelFetch(uLDat,ivec2(2,i),0); float c=clamp((-dot(L,D.xyz)-B.w)/(1.-B.w),0.,1.); at*=D.w>.5?c*c*(1.8-.8*c)*mix(1.,.16,smoothstep(-.015,.07,-L.y)):smoothstep(0.,.45,c); if(D.w>.5){ gz=.12; hi=7.; at*=min(1.,.2+d2*.02)*mix(.36,1.,abs(n.y)); } } if(at<.002) continue;      // a headlight is brightest in its middle, fades out sideways and is cut off above the lamp, so that it lights the road and not the faces
-    float nl=dot(n,L); if(B.w>0.) nl=mix(nl,1.,gz*step(0.,nl)); dif+=B.rgb*(at*max((nl+wrap)/(1.+wrap),0.));
+    float at=w*w/(1.+d2*A.w*7.),gz=.22,hi=24.; if(B.w!=0.){ float cone=abs(B.w),c; bool sd=B.w<0.; if(sd) c=clamp((L.y-cone)/(1.-cone),0.,1.); else { vec4 D=texelFetch(uLDat,ivec2(2,i),0); c=clamp((-dot(L,D.xyz)-cone)/(1.-cone),0.,1.); sd=D.w>.5; } at*=sd?c*c*(1.8-.8*c)*mix(1.,.16,smoothstep(-.015,.07,-L.y)):smoothstep(0.,.45,c); if(sd){ gz=.12; hi=7.; at*=min(1.,.2+d2*.02)*mix(.36,1.,abs(n.y)); } } if(at<.002) continue;      // a headlight is brightest in its middle, fades out sideways and is cut off above the lamp, so that it lights the road and not the faces
+    float nl=dot(n,L); if(B.w!=0.) nl=mix(nl,1.,gz*step(0.,nl)); dif+=B.rgb*(at*max((nl+wrap)/(1.+wrap),0.));
     if(rough<.8){ vec3 H=normalize(L+v); float nh=clamp(dot(n,H),0.,1.),dd=nh*nh*(a2-1.)+1.; spe+=B.rgb*(at*min(a2/(dd*dd),hi)*.25*clamp(nl,0.,1.)*(.04+.96*pow(1.-clamp(dot(v,H),0.,1.),5.))); } }
 }
 // The city's street lamps beyond the reach of real lights: pools along the kerbs, seen from afar as strings of orange. x: strength at p
@@ -904,7 +904,7 @@ mediump vec3 ambient(mediump vec3 n,float y){                      // sky above,
   return a*mix(vec3(1.),vec3(1.42,1.33,1.20),uPal[16].w)*mix(mix(vec3(.80),vec3(1.08,.96,.82),uPal[16].w),vec3(1.),open_); }
 
 // ---- standing water ----
-#if defined(P_GROUND)||defined(P_RICH)
+#if defined(P_GROUND)||defined(P_RICH)||defined(P_NAT)||defined(P_WALK)
 vec3 mirror(vec2 g){                               // half-resolution mirror image, four taps to smooth its edges
   vec2 u=gl_FragCoord.xy/uRes+g,e=1./vec2(textureSize(uRefl,0)); return .25*(texture(uRefl,u+e*vec2(.75,.3)).rgb+texture(uRefl,u+e*vec2(-.3,.75)).rgb+texture(uRefl,u-e*vec2(.75,.3)).rgb+texture(uRefl,u-e*vec2(-.3,.75)).rgb);
 }
@@ -915,7 +915,7 @@ vec2 wakeRings(vec2 p){ vec2 g=vec2(0.); for(int i=0;i<8;i++){ vec4 q=uRip[i]; i
 #endif
 
 // ---- rooms behind glass ----
-#if defined(P_WALL)||defined(P_RICH)
+#if defined(P_WALL)||defined(P_RICH)||defined(P_WIN)
 vec3 pack(float h){                                // printed packaging: a handful of ink colours rather than a rainbow
   const vec3 K[10]=vec3[10](vec3(.52,.07,.05),vec3(.62,.44,.09),vec3(.60,.57,.50),vec3(.07,.14,.36),vec3(.09,.27,.12),vec3(.58,.24,.06),vec3(.25,.15,.08),vec3(.55,.48,.36),vec3(.10,.30,.34),vec3(.44,.10,.16)); return desat(K[int(fract(h)*9.99)],.88);
 }
@@ -930,7 +930,7 @@ vec3 roomAt(vec3 p,vec3 d,vec3 room,float r,float lit,float office){
   vec3 b=bulb(r,office); return c*(b*uGain*lit*(.30+.62*smoothstep(.3,3.2,h.y))*exp(-h.z*.10)+vec3(.10,.12,.16)*uPal[16].w*exp(-h.z*.22)*(1.-h.z*.12))+b*gl*lit*uGain*1.5;
 }
 #endif
-#ifdef P_WALL
+#if defined(P_WALL)||defined(P_WIN)
 float glint(){ return 1.+1.5*uNight*smoothstep(150.,1100.,distance(vP,uCam)); }      // lit windows read brighter against the dark from afar, as they do to the eye
 // The glass of one window: q runs over the opening from lo to up (metres), id its hash, V3 the view in wall space (z inwards). Rooms up close, a flat average far away.
 vec3 windowCol(vec2 q,vec2 lo,vec2 up,float r,vec3 d,vec3 N,vec3 V,float sh,float fw,float lit,float office,float far){
@@ -1670,27 +1670,30 @@ struct Veil {
 };
 
 // Families of materials, one shader each. Ground never casts shadows; panes are blended last.
-enum Fam : uint8_t { FM_BASE, FM_GROUND, FM_WALL, FM_RICH, FM_CUT, FM_PANE, FM_N };
+enum Fam : uint8_t { FM_BASE, FM_GROUND, FM_WALL, FM_RICH, FM_CUT, FM_PANE, FM_WALK, FM_WIN, FM_NAT, FM_N };  // WALK/NAT/WIN: ground, nature and window walls split off on phones, so each program carries only its own materials
 static Fam famOf(uint8_t m) {
   switch (m) {
     case M_ASPHALT:
     case M_PAINT:
+      return FM_GROUND;
     case M_SIDEWALK:
     case M_PAVER:
-      return FM_GROUND;
+      return FM_WALK;
     case M_BRICK:
     case M_STONE:
     case M_WINDOW:
+      return FM_WALL;
     case M_FACADE:
     case M_CURTAIN:
-      return FM_WALL;
+      return FM_WIN;
     case M_SHOPWIN:
+    case M_SCREEN:
+      return FM_RICH;
     case M_WATER:
     case M_RIVER:
-    case M_SCREEN:
     case M_GRASS:
     case M_ROCK:
-      return FM_RICH;
+      return FM_NAT;
     case M_SIGN:
     case M_LEAF:
     case M_FENCE:
@@ -1853,7 +1856,7 @@ static Cooked cook(const Mesh &m, float grain, bool lod = true) {
   }
   for (size_t t = 0; t < nt && lod; t++) {
     const Vtx &a = m.v[o.i[t * 3]], &b = m.v[o.i[t * 3 + 1]], &c = m.v[o.i[t * 3 + 2]];
-    if ((famOf(a.m[0]) == FM_WALL || a.m[0] == M_ROOF) && len(cross(b.p - a.p, c.p - a.p)) > 20)
+    if ((famOf(a.m[0]) == FM_WALL || famOf(a.m[0]) == FM_WIN || a.m[0] == M_ROOF) && len(cross(b.p - a.p, c.p - a.p)) > 20)
       for (vec3 p : {a.p, b.p, c.p}) o.wall.push_back(p);
   }
   if (!lod || nt < 60) return o;
@@ -2549,12 +2552,14 @@ struct Renderer {
     const int k = phone ? 1 : 0;
     if (k == kind) return;
     if (!sceneSet[k][0].id) {
-      static const char *fam[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE"};
+      static const char *famD[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE", "P_GROUND", "P_WALL", "P_RICH"};
+      static const char *famP[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE", "P_WALK", "P_WIN", "P_NAT"};
       const std::string fs = std::string(FS_SCENE) + GLSL_LAMP + FS_PHONE;
       for (int f = 0; f < FM_N; f++) {
-        const std::string d = std::string(k ? "#define PHONE\n" : "") + "#define COLOUR\n#define " + fam[f] + "\n" + (f == FM_CUT ? LEAF_GLSL : "");
-        sceneSet[k][f] = makeProg(fam[f], VS_SCENE, fs.c_str(), d, k == 1);
-        if (f != FM_PANE) lowSet[k][f] = makeProg(fam[f], VS_SCENE, fs.c_str(), d + "#define LOW\n#define MIRROR\n", k == 1);
+        const char *fn = k ? famP[f] : famD[f];  // the desktop keeps each split family under its parent's name; phones get their own
+        const std::string d = std::string(k ? "#define PHONE\n" : "") + "#define COLOUR\n#define " + fn + "\n" + (f == FM_CUT ? LEAF_GLSL : "");
+        sceneSet[k][f] = makeProg(fn, VS_SCENE, fs.c_str(), d, k == 1);
+        if (f != FM_PANE) lowSet[k][f] = makeProg(fn, VS_SCENE, fs.c_str(), d + "#define LOW\n#define MIRROR\n", k == 1);
         show(.1f + .05f * (f + 1));
       }
     }
@@ -2567,7 +2572,7 @@ struct Renderer {
 #ifdef GAME_PORT
     useScene(show);
 #else
-    static const char *fam[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE"};
+    static const char *fam[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE", "P_GROUND", "P_WALL", "P_RICH"};
     for (int f = 0; f < FM_N; f++) {
       std::string d = std::string("#define COLOUR\n#define ") + fam[f] + "\n" + (f == FM_CUT ? LEAF_GLSL : "");
       scene[f] = makeProg(fam[f], VS_SCENE, FS_SCENE, d);
@@ -3132,7 +3137,7 @@ struct Renderer {
     fr.moon = {mo.x, mo.y, mo.z, smooth(-1, -9, e) * smooth(-.01f, .06f, mo.y) * (1 - .97f * grey)};
     fr.envA = {nt, sat(gEnv.wet), rain, byHour(HM, 11, hr)};
     fr.envB = {byHour(OF, 9, hr), gain, grey, (float)std::min<int>(16, (int)pud.size())};
-    fr.fog = {.00017f + .00005f * smooth(35, 8, fabsf(e)) + .0010f * rain * rain + .009f * fog * fog, 200,
+    fr.fog = {.00030f + .00009f * smooth(35, 8, fabsf(e)) + .0018f * rain * rain + .016f * fog * fog, 200,  // a little foggier far buildings (player allowance)
               .05f + .05f * smooth(45, 10, fabsf(e)) + .15f * rain + .3f * fog, sat(.35f * rain + fog)};
     for (int i = 0; i < 16; i++) fr.pud[i] = i < (int)pud.size() ? vec4{pud[i].x, pud[i].z, pud[i].r, pud[i].sq} : vec4{};
     for (int i = 0; i < 8; i++) fr.rip[i] = rip[i];
@@ -3179,7 +3184,7 @@ struct Renderer {
       vec3 dir = spot ? norm(l.d) : vec3{0, -1, 0};
       vec3 c = l.c * fr.envB.y;
       dat[n * 3] = {l.p.x, l.p.y, l.p.z, 1 / (l.r * l.r)};
-      dat[n * 3 + 1] = {c.x, c.y, c.z, spot ? l.cone : 0};
+      dat[n * 3 + 1] = {c.x, c.y, c.z, spot ? (dir.x == 0 && dir.z == 0 && dir.y < 0 ? -l.cone : l.cone) : 0};  // a spot straight down carries its cone negated: shaders then know its direction without fetching the third texel
       dat[n * 3 + 2] = {dir.x, dir.y, dir.z, spot && fabsf(dir.y) < .3f ? 1.f : 0.f};
       float pw = c.x + c.y + c.z, sn = spot ? sqrtf(std::max(0.f, 1 - l.cone * l.cone)) : 0, fl = sqrtf(dir.x * dir.x + dir.z * dir.z);
       int a0 = std::max(0, (int)((l.p.x - l.r - x0) / CELL)), a1 = std::min(GRID - 1, (int)((l.p.x + l.r - x0) / CELL)),
@@ -3307,7 +3312,7 @@ struct Renderer {
     return l;
   }  // the coarsest level whose losses stay below this size
   static void solidSides(int f, bool mirrored) {
-    if (f == FM_WALL || f == FM_GROUND) {
+    if (f == FM_WALL || f == FM_GROUND || f == FM_WIN || f == FM_WALK) {
       glEnable(GL_CULL_FACE);
       glFrontFace(mirrored ? GL_CW : GL_CCW);
     } else
@@ -3444,7 +3449,7 @@ struct Renderer {
         p.use();
         p.m("uVP", vp);
         p.f("uGust", gTime);
-        for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_CUT})
+        for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_WIN, (int)FM_NAT, (int)FM_CUT})
           if ((f == FM_CUT) == (cut == 1)) {
             solidSides(f, false);
             play(f);
@@ -3461,7 +3466,7 @@ struct Renderer {
       p.use();
       p.m("uVP", vp);
       p.f("uGust", gTime);
-      for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_CUT})
+      for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_WIN, (int)FM_NAT, (int)FM_CUT})
         if ((f == FM_CUT) == (cut == 1)) solidSides(f, false), play(list, f);
     }
     glDisable(GL_CULL_FACE);
@@ -3736,7 +3741,7 @@ struct Renderer {
       glDepthMask(GL_TRUE);
     };
     auto opaque = [&](Prog *pr, const mat4 &vp, vec3 cam, float w, float h, const std::vector<Batch> &b) {
-      for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_GROUND, (int)FM_CUT}) {
+      for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_GROUND, (int)FM_WIN, (int)FM_WALK, (int)FM_NAT, (int)FM_CUT}) {
         if (f == FM_CUT) {
           glEnable(GL_BLEND);
           glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
@@ -35433,7 +35438,7 @@ static Garage cars;
 // happened.
 
 static const int NPC_N = 72, NPC_ALL = NPC_N + 26, BIRD_N = 20,
-                 FAR_N = 320;  // people from NPC_N to NPC_ALL belong to the police module: officers and gangsters
+                 FAR_N = 256;  // -20% crowd density (player allowance)
 enum SnapFlag {
   SNF_GROUND = 1,
   SNF_GRIND = 2,
@@ -51135,7 +51140,7 @@ struct Life {
     };
     for (rIn = 74; rIn > 34 && mass(rIn) > 58; rIn -= 4) {
     }
-    wantIn = std::min(60.f, mass(rIn));
+    wantIn = std::min(48.f, mass(rIn));  // -20% near crowd (player allowance)
     for (rOut = 150; rOut > 90 && mass(rOut) - wantIn > FAR_N - 14; rOut -= 6) {
     }
     wantFar = std::min(FAR_N - 14.f, mass(rOut) - wantIn);
@@ -54198,6 +54203,7 @@ struct Traffic {
   static uint8_t b8(float x) { return (uint8_t)clampf(x * 255 + .5f, 0, 255); }
 };
 static Traffic traffic;
+static const float TRAFFIC_SCALE = 0.5f;  // the player allows at most half the usual vehicles
 // ============================================================================
 //  12. POLICE AND ARMED PEOPLE
 //      Wanted stars, officers on foot and in cars, roadblocks, a helicopter,
@@ -67679,7 +67685,7 @@ void Missions::script(float dt) {
                    ? 0.f
                    : CAP[cur];
   police.grip = GRIP[cur];
-  traffic.ease = (cur == 4 && hero.p.x < -300) || (cur == 9 && hero.p.x < -60) ? .1f : EASE[cur];
+  traffic.ease = ((cur == 4 && hero.p.x < -300) || (cur == 9 && hero.p.x < -60) ? .1f : EASE[cur]) * TRAFFIC_SCALE;
   const vec3 yellow = rgb(0xf5c518), boot = rgb(0xe0b010);
   nurse(cur == 11 ? .18f : cur == 4 || cur == 9 ? .3f : .45f);
   switch (cur) {
@@ -69465,7 +69471,7 @@ void Missions::step(float dt) {
   }
   police.cap = cur < 0 ? 5.f : 0.f;
   police.grip = 1;
-  traffic.ease = cur == STREET ? .2f : cur == TAXI || cur == VIGIL ? .45f : 1.f;
+  traffic.ease = (cur == STREET ? .2f : cur == TAXI || cur == VIGIL ? .45f : 1.f) * TRAFFIC_SCALE;
   fresh = enter;
   enter = false;
   pull = -1;
